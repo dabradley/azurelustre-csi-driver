@@ -429,6 +429,10 @@ Do not merge an unbounded newer `development` head.
 
 ### Record the published release
 
+Set `stable_release` in `deploy/install-driver.sh` to `vX.Y.Z` only after
+the tag and released driver images are available. Do not select an RC or
+change this pin for a chart-only release.
+
 Update the existing release documentation:
 
 - In `README.md`, derive the `main branch` row and new `vX.Y.Z` row from the
@@ -486,7 +490,7 @@ gh release create vX.Y.Z --verify-tag --title "vX.Y.Z" \
 
 ## Step 8 - Update development's published records
 
-After the `main` publication PR merges, create a documentation branch from the
+After the `main` publication PR merges, create a branch from the
 current `development` branch:
 
 ```console
@@ -495,6 +499,7 @@ git pull --ff-only
 git switch -c document-vX.Y.Z-release
 ```
 
+Set `stable_release` in `deploy/install-driver.sh` to the same tag as `main`.
 Update the existing tables and examples:
 
 - Copy the published flavor text, updated `main branch` row, and new `vX.Y.Z`
@@ -508,10 +513,9 @@ Update the existing tables and examples:
   `deploy/README-distribution-specific.md`, `docs/csi-debug.md`,
   `docs/csi-dev.md`, and `test/integration_dalec/README.md` on `main`.
 
-The resulting PR is documentation-only. Do not copy release-pinned deploy
-manifests or overwrite the development image version, source chart, or newer
-product changes. Review the full diff and run the canonical validation. Open
-the normal reviewed PR to `development`.
+Do not copy release-pinned deploy manifests or overwrite the development image
+version, source chart, or newer product changes. Review the full diff and run
+the canonical validation. Open the normal reviewed PR to `development`.
 
 ## Chart-only releases
 

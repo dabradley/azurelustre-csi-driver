@@ -15,6 +15,8 @@
 # limitations under the License.
 set -euo pipefail
 
+readonly stable_release="v0.7.0"
+readonly upstream="https://raw.githubusercontent.com/kubernetes-sigs/azurelustre-csi-driver"
 CONFIGMAP_NAME="csi-azurelustre-entrypoint"
 
 # Namespace the driver is installed into. Defaults to kube-system to preserve
@@ -23,22 +25,12 @@ CONFIGMAP_NAME="csi-azurelustre-entrypoint"
 # apply time and the namespace is created if it does not already exist.
 NAMESPACE="${NAMESPACE:-kube-system}"
 
-# Apply a manifest, rewriting its `namespace: kube-system` references to the
-# configured NAMESPACE. Handles both local file paths and remote URLs.
-function apply_manifest {
-  local src="$1"
-  if [[ "${src}" == http* ]]; then
-    curl -fsSL "${src}"
-  else
-    cat "${src}"
-  fi | sed "s/namespace: kube-system/namespace: ${NAMESPACE}/g" | kubectl apply -f -
-}
-
 function usage {
-    echo "Usage: $0 [--custom-entrypoint <file>] [branch|local|url]"
+    echo "Usage: $0 [--custom-entrypoint <file>] [tag|main|local]"
     echo
-    echo "branch: The branch from which to install the Azure Lustre CSI Driver to install. Default is 'main'."
-    echo "local: Deploy out of local filesystem."
+    echo "Omit the argument or pass 'main' to install the default release (${stable_release})."
+    echo "Pass an official release tag (vX.Y.Z or refs/tags/vX.Y.Z) to install that release."
+    echo "For a branch or commit, check it out and run ./deploy/install-driver.sh local."
     echo
     echo "Options:"
     echo "  --custom-entrypoint <file>  Use a custom entrypoint script via ConfigMap instead of the"
@@ -46,11 +38,10 @@ function usage {
     echo "                              containers. Without this flag, the built-in entrypoint is used."
     echo
     echo "Example:"
-    echo "$0 # install from remote main"
-    echo "$0 main # install from remote branch or reference"
-    echo "$0 local # install from locally checked out branch"
-    echo "$0 https://raw.githubusercontent.com/csmuell/azurelustre-csi-driver/main # install from given remote repository/branch"
-    echo "$0 --custom-entrypoint ./my-entrypoint.sh local # install with custom entrypoint"
+    echo "$0 # install ${stable_release} (default)"
+    echo "$0 ${stable_release} # install a specific release"
+    echo "$0 local # use manifests from the current checkout"
+    echo "$0 --custom-entrypoint ./my-entrypoint.sh ${stable_release} # use the installed driver's release tag"
     exit 1
 }
 
@@ -80,34 +71,53 @@ if [[ "$#" -gt 1 ]]; then
   usage
 fi
 
-branch="main"
-repo="https://raw.githubusercontent.com/kubernetes-sigs/azurelustre-csi-driver/${branch}/deploy"
-
-if [[ "$#" -eq 1 ]]; then
-  case "$1" in
-    local)
-      repo="$(git rev-parse --show-toplevel)/deploy"
-      ;;
-    http*)
-      repo="${1}/deploy"
-      ;;
-    *)
-      branch="${1}"
-      repo="https://raw.githubusercontent.com/kubernetes-sigs/azurelustre-csi-driver/${branch}/deploy"
-      ;;
-  esac
+ref="${1-main}"
+if [[ "${ref}" == main ]]; then
+  ref="${stable_release}"
 fi
 
-verify="${repo}/install-driver.sh"
-if ! [[ -f "${verify}" ]]; then
-  if ! curl -L -Is --fail "${verify}" > /dev/null; then
-    echo "Unknown repository: ${repo} ${verify} does not exist."
-    usage
+if [[ -n "${custom_entrypoint}" && ! -f "${custom_entrypoint}" ]]; then
+  echo "Error: Custom entrypoint file not found: ${custom_entrypoint}" >&2
+  exit 1
+fi
+
+release_installer=""
+if [[ "${ref}" == local ]]; then
+  repo="$(git rev-parse --show-toplevel)/deploy"
+  if [[ ! -f "${repo}/install-driver.sh" ]]; then
+    echo "Error: Expected a regular installer file at ${repo}/install-driver.sh." >&2
+    exit 1
+  fi
+else
+  ref="${ref#refs/tags/}"
+  if [[ ! "${ref}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[[:alnum:].-]+)?$ ]]; then
+    echo "Error: Expected an official release tag, 'main' or 'local'." >&2
+    echo "For a branch or commit, check it out and run ./deploy/install-driver.sh local." >&2
+    exit 1
+  fi
+
+  # Installers through v0.7.x hardcode kube-system.
+  if [[ "${ref}" == v0.[0-7].* && "${NAMESPACE}" != kube-system ]]; then
+    echo "Error: ${ref} does not support a custom namespace with the manifest installer. Use Helm for that release." >&2
+    exit 1
+  fi
+
+  repo="${upstream}/refs/tags/${ref}/deploy"
+  # Only the downloaded installer should use its own manifest list.
+  if [[ "${_AZURELUSTRE_INSTALLER_TAG:-}" != "${ref}" ]]; then
+    release_dir="$(mktemp -d)"
+    release_installer="${release_dir}/install-driver.sh"
+    trap 'rm -f -- "${release_installer}"; rmdir -- "${release_dir}"' EXIT
+    if ! curl -fsSL --max-time 60 --output "${release_installer}" "${repo}/install-driver.sh" ||
+       [[ ! -s "${release_installer}" ]]; then
+      echo "Error: Could not download the installer for release ${ref} from ${repo}/install-driver.sh." >&2
+      exit 1
+    fi
   fi
 fi
 
 echo
-echo "Installing Azure Lustre CSI Driver branch: ${branch}, repo: ${repo} ..."
+echo "Installing Azure Lustre CSI Driver from ${ref} (${repo}) ..."
 echo "Target namespace: ${NAMESPACE}"
 
 # CSIDriver is cluster-scoped and has no install namespace. Check workloads too,
@@ -139,6 +149,44 @@ if [[ -n "${existing_driver}" && -z "${existing_ns}" ]]; then
   exit 1
 fi
 
+if [[ -n "${release_installer}" ]]; then
+  release_args=()
+  if [[ -n "${custom_entrypoint}" ]]; then
+    release_args+=(--custom-entrypoint "${custom_entrypoint}")
+  fi
+  # Older installers need the qualified tag. The private marker keeps newer
+  # installers from downloading themselves again for the same tag.
+  _AZURELUSTRE_INSTALLER_TAG="${ref}" bash "${release_installer}" "${release_args[@]}" "refs/tags/${ref}"
+  exit
+fi
+
+# A missing manifest must not leave the controller deleted during an upgrade.
+manifest_files=(
+  rbac-csi-azurelustre-controller.yaml
+  rbac-csi-azurelustre-node.yaml
+  csi-azurelustre-driver.yaml
+  csi-azurelustre-controller.yaml
+  pdb-csi-azurelustre-controller.yaml
+  csi-azurelustre-node-jammy.yaml
+  csi-azurelustre-node-noble.yaml
+  csi-azurelustre-node-azurelinux3.yaml
+)
+manifests=()
+for file in "${manifest_files[@]}"; do
+  src="${repo}/${file}"
+  if [[ "${ref}" == local ]]; then
+    manifest="$(<"${src}")"
+  elif ! manifest="$(curl -fsSL --max-time 60 "${src}")"; then
+    echo "Error: Could not download manifest ${src}." >&2
+    exit 1
+  fi
+  if [[ -z "${manifest}" ]]; then
+    echo "Error: Empty manifest at ${src}." >&2
+    exit 1
+  fi
+  manifests+=("${manifest}")
+done
+
 # Ensure the target namespace exists (kube-system always does; a custom
 # namespace may not). Idempotent via server-side apply of a dry-run manifest.
 if [[ "${NAMESPACE}" != "kube-system" ]]; then
@@ -148,10 +196,6 @@ fi
 # Handle custom entrypoint ConfigMap
 configmap_changed="false"
 if [[ -n "${custom_entrypoint}" ]]; then
-  if [[ ! -f "${custom_entrypoint}" ]]; then
-    echo "Error: Custom entrypoint file not found: ${custom_entrypoint}"
-    exit 1
-  fi
   echo "Creating ConfigMap '${CONFIGMAP_NAME}' from custom entrypoint: ${custom_entrypoint}"
   kubectl create configmap "${CONFIGMAP_NAME}" \
     --from-file=entrypoint.sh="${custom_entrypoint}" \
@@ -181,14 +225,9 @@ kubectl delete clusterrolebinding csi-azurelustre-controller-secret-binding --ig
 kubectl delete clusterrole csi-azurelustre-node-secret-role --ignore-not-found
 kubectl delete clusterrolebinding csi-azurelustre-node-secret-binding --ignore-not-found
 
-apply_manifest "${repo}/rbac-csi-azurelustre-controller.yaml"
-apply_manifest "${repo}/rbac-csi-azurelustre-node.yaml"
-apply_manifest "${repo}/csi-azurelustre-driver.yaml"
-apply_manifest "${repo}/csi-azurelustre-controller.yaml"
-apply_manifest "${repo}/pdb-csi-azurelustre-controller.yaml"
-apply_manifest "${repo}/csi-azurelustre-node-jammy.yaml"
-apply_manifest "${repo}/csi-azurelustre-node-noble.yaml"
-apply_manifest "${repo}/csi-azurelustre-node-azurelinux3.yaml"
+for manifest in "${manifests[@]}"; do
+  kubectl apply -f - <<<"${manifest//namespace: kube-system/namespace: ${NAMESPACE}}"
+done
 
 # Restart node DaemonSet pods only if the ConfigMap state changed.
 # The custom entrypoint ConfigMap is only mounted into node DaemonSets,
