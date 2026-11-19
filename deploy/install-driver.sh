@@ -15,6 +15,8 @@
 # limitations under the License.
 set -euo pipefail
 
+readonly stable_release="v0.7.0"
+readonly upstream="https://raw.githubusercontent.com/kubernetes-sigs/azurelustre-csi-driver"
 CONFIGMAP_NAME="csi-azurelustre-entrypoint"
 
 # Namespace the driver is installed into. Defaults to kube-system to preserve
@@ -35,10 +37,10 @@ function apply_manifest {
 }
 
 function usage {
-    echo "Usage: $0 [--custom-entrypoint <file>] [branch|local|url]"
+    echo "Usage: $0 [--custom-entrypoint <file>] [tag|branch|local|url]"
     echo
-    echo "branch: The branch from which to install the Azure Lustre CSI Driver to install. Default is 'main'."
-    echo "local: Deploy out of local filesystem."
+    echo "Omit the ref or pass 'main' to install the default release (${stable_release})."
+    echo "Pass a tag to install a specific release. You can also pass a branch name or source URL."
     echo
     echo "Options:"
     echo "  --custom-entrypoint <file>  Use a custom entrypoint script via ConfigMap instead of the"
@@ -46,10 +48,9 @@ function usage {
     echo "                              containers. Without this flag, the built-in entrypoint is used."
     echo
     echo "Example:"
-    echo "$0 # install from remote main"
-    echo "$0 main # install from remote branch or reference"
-    echo "$0 local # install from locally checked out branch"
-    echo "$0 https://raw.githubusercontent.com/csmuell/azurelustre-csi-driver/main # install from given remote repository/branch"
+    echo "$0 # install ${stable_release} (default)"
+    echo "$0 ${stable_release} # install a specific release"
+    echo "$0 local # use manifests from the current checkout"
     echo "$0 --custom-entrypoint ./my-entrypoint.sh local # install with custom entrypoint"
     exit 1
 }
@@ -80,34 +81,60 @@ if [[ "$#" -gt 1 ]]; then
   usage
 fi
 
-branch="main"
-repo="https://raw.githubusercontent.com/kubernetes-sigs/azurelustre-csi-driver/${branch}/deploy"
+ref="${1:-${stable_release}}"
+if [[ "${ref}" == main ]]; then
+  ref="${stable_release}"
+fi
 
-if [[ "$#" -eq 1 ]]; then
-  case "$1" in
+if [[ -n "${custom_entrypoint}" && ! -f "${custom_entrypoint}" ]]; then
+  echo "Error: Custom entrypoint file not found: ${custom_entrypoint}" >&2
+  exit 1
+fi
+
+release_source=""
+case "${ref}" in
     local)
       repo="$(git rev-parse --show-toplevel)/deploy"
       ;;
     http*)
-      repo="${1}/deploy"
+      repo="${ref%/}/deploy"
       ;;
     *)
-      branch="${1}"
-      repo="https://raw.githubusercontent.com/kubernetes-sigs/azurelustre-csi-driver/${branch}/deploy"
+      if [[ "${ref}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[[:alnum:].-]+)?$ ]]; then
+        release_source="${upstream}/refs/tags/${ref}"
+        repo="${release_source}/deploy"
+      else
+        repo="${upstream}/${ref}/deploy"
+      fi
       ;;
-  esac
-fi
+esac
 
 verify="${repo}/install-driver.sh"
-if ! [[ -f "${verify}" ]]; then
-  if ! curl -L -Is --fail "${verify}" > /dev/null; then
-    echo "Unknown repository: ${repo} ${verify} does not exist."
-    usage
+if [[ -n "${release_source}" ]]; then
+  # Installers through v0.7.x hardcode kube-system.
+  if [[ "${ref}" == v0.[0-7].* && "${NAMESPACE}" != kube-system ]]; then
+    echo "Error: ${ref} does not support a custom namespace with the manifest installer. Use Helm for that release." >&2
+    exit 1
   fi
+  release_dir="$(mktemp -d)"
+  trap 'rm -f -- "${release_dir}/install-driver.sh"; rmdir -- "${release_dir}"' EXIT
+  if ! curl -fsSL --max-time 60 --output "${release_dir}/install-driver.sh" "${verify}" ||
+     [[ ! -s "${release_dir}/install-driver.sh" ]]; then
+    echo "Error: Could not download the installer for release ${ref} from ${verify}." >&2
+    exit 1
+  fi
+elif [[ "${ref}" == local ]]; then
+  if [[ ! -f "${verify}" ]]; then
+    echo "Error: Expected a regular installer file at ${verify}." >&2
+    exit 1
+  fi
+elif ! curl -fsSLI --max-time 60 "${verify}" > /dev/null; then
+  echo "Error: Could not verify the installer at ${verify}." >&2
+  exit 1
 fi
 
 echo
-echo "Installing Azure Lustre CSI Driver branch: ${branch}, repo: ${repo} ..."
+echo "Installing Azure Lustre CSI Driver from ${ref} (${repo}) ..."
 echo "Target namespace: ${NAMESPACE}"
 
 # CSIDriver is cluster-scoped and has no install namespace. Check workloads too,
@@ -139,6 +166,17 @@ if [[ -n "${existing_driver}" && -z "${existing_ns}" ]]; then
   exit 1
 fi
 
+if [[ -n "${release_source}" ]]; then
+  release_args=()
+  if [[ -n "${custom_entrypoint}" ]]; then
+    release_args+=(--custom-entrypoint "${custom_entrypoint}")
+  fi
+  # The explicit tagged URL makes the downloaded script use its own manifests
+  # without resolving the default or dispatching to itself again.
+  bash "${release_dir}/install-driver.sh" "${release_args[@]}" "${release_source}"
+  exit
+fi
+
 # Ensure the target namespace exists (kube-system always does; a custom
 # namespace may not). Idempotent via server-side apply of a dry-run manifest.
 if [[ "${NAMESPACE}" != "kube-system" ]]; then
@@ -148,10 +186,6 @@ fi
 # Handle custom entrypoint ConfigMap
 configmap_changed="false"
 if [[ -n "${custom_entrypoint}" ]]; then
-  if [[ ! -f "${custom_entrypoint}" ]]; then
-    echo "Error: Custom entrypoint file not found: ${custom_entrypoint}"
-    exit 1
-  fi
   echo "Creating ConfigMap '${CONFIGMAP_NAME}' from custom entrypoint: ${custom_entrypoint}"
   kubectl create configmap "${CONFIGMAP_NAME}" \
     --from-file=entrypoint.sh="${custom_entrypoint}" \

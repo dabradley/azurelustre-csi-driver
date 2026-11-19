@@ -85,10 +85,11 @@ For the full list of configurable values, version history, and advanced Helm usa
 - Option 1: Remote install
 
     ```shell
-    curl -skSL https://raw.githubusercontent.com/kubernetes-sigs/azurelustre-csi-driver/main/deploy/install-driver.sh | bash -s main
+    set -o pipefail
+    curl -fsSL https://raw.githubusercontent.com/kubernetes-sigs/azurelustre-csi-driver/main/deploy/install-driver.sh | bash
     ```
 
-- Option 2: Local install
+- Option 2: Run the installer from a repository download or clone
 
     ```shell
     git clone https://github.com/kubernetes-sigs/azurelustre-csi-driver.git
@@ -96,11 +97,19 @@ For the full list of configurable values, version history, and advanced Helm usa
     ./deploy/install-driver.sh
     ```
 
+Both commands install the default release pinned in the script, not the current
+branch's manifests. To install a specific release, pass its driver tag, for
+example `./deploy/install-driver.sh v0.7.0`. Older saved installers may still
+default to `main`; re-download the script or pass the tag explicitly.
+
+You can also pass a branch name or source URL, or use `./deploy/install-driver.sh local`
+for manifests in your checkout. Those manifests must reference images your cluster can pull.
+
 > [!NOTE]
-> Both `install-driver.sh` and `uninstall-driver.sh` install into `kube-system`
-> by default. To use a different namespace, set the `NAMESPACE` environment
-> variable (the script creates the namespace if it does not exist and rewrites
-> the manifests' namespace at apply time):
+> Manifest installation and uninstall default to `kube-system`. For releases
+> that support a different namespace, set `NAMESPACE`. Manifest installers
+> through v0.7.x support only `kube-system`; use Helm if you need a custom namespace.
+> To test a custom namespace from the current checkout:
 >
 > ```shell
 > NAMESPACE=azurelustre-system ./deploy/install-driver.sh local
@@ -154,7 +163,8 @@ For the full list of configurable values, version history, and advanced Helm usa
 
     First follow the [safe teardown procedure](../charts/README.md#safe-teardown-procedure),
     including data-retention decisions and completion of unmount/backend cleanup.
-    Then run the uninstall script from the matching driver checkout:
+    Then run the maintained uninstall script. It does not need the installed
+    version's checkout or deploy manifests:
 
     ```shell
     ./deploy/uninstall-driver.sh
@@ -189,6 +199,26 @@ For the full list of configurable values, version history, and advanced Helm usa
     up LNet), the `azurelustre` driver, the `liveness-probe` sidecar, and
     `node-driver-registrar`. See [Node pod container architecture](#node-pod-container-architecture)
     below.
+
+## Migrate from 0.x to 1.x
+
+Starting with v1.0.0, in-place upgrades from 0.x to 1.x are not supported. Plan
+a maintenance window to uninstall the old driver and install the new one. You
+do not need to delete the backing Lustre filesystems.
+
+1. Follow the [safe teardown procedure](../charts/README.md#safe-teardown-procedure)
+   while the old driver is still running. Stop workloads and new provisioning,
+   and wait for pending operations and unmounts to finish. For filesystems you
+   want to keep, set and verify `Retain` on the **existing PVs** before deleting
+   their claims, and record the mappings needed to reattach the filesystems.
+2. Remove the old driver using the procedure for its installation method:
+   the manifest uninstall script, `helm uninstall`, or
+   [AKS extension deletion](../charts/README.md#azure-managed-extensions).
+   Verify that the old driver resources are gone. Do not bypass the PV guard
+   with `--force` as part of a normal migration.
+3. Install a 1.x release using one installation method. Use
+   [static provisioning](static-provisioning.md#option-2-use-pv) to reconnect
+   retained filesystems and verify access before restarting workloads.
 
 ## Supported node operating systems
 

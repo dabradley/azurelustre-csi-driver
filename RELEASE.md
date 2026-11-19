@@ -97,6 +97,11 @@ moved.
 After publication, Step 8 copies the new release records from `main` to
 `development`. The release branch and tags remain unchanged.
 
+Before publishing v1.0.0, validate the
+[0.x to 1.x migration](docs/install-csi-driver.md#migrate-from-0x-to-1x) on a
+test cluster. Verify legacy teardown, clean installation, and reattachment of
+a retained filesystem. An in-place upgrade from 0.x is not a supported path.
+
 This document is the source of truth for the release surface. Any change that
 adds, removes, or renames an image flavor, deploy manifest, chart file, install
 path, or version-bearing document must update this checklist in the same pull
@@ -401,14 +406,17 @@ This merge includes the selected product history, including any source-chart
 changes that preceded the driver tag, but excludes the release-only snapshot
 commit.
 
-### Prepare the deploy manifests
+### Preserve deploy URLs used by older installers
 
-Restore the deploy manifests from the stable tag. Commit them before applying
-any post-tag fixes so the cherry-picks start from a clean working tree:
+Release installs use the selected tag for both the script and its manifests.
+Saved older installers still fetch `main/deploy/`, so keep these YAML files
+pinned for compatibility.
+Do not copy the scripts from the tag. Commit the manifests before applying any
+post-tag fixes so the cherry-picks start from a clean working tree:
 
 ```console
-git restore --source vX.Y.Z -- deploy
-git add deploy
+git restore --source vX.Y.Z -- 'deploy/*.yaml'
+git add 'deploy/*.yaml'
 git commit -m "Prepare vX.Y.Z deploy manifests"
 ```
 
@@ -427,10 +435,13 @@ version labels. After applying the fixes, ensure all driver images and
 `app.kubernetes.io/version` labels still use `vX.Y.Z` as in Step 1.
 Do not merge an unbounded newer `development` head.
 
-### Record the published release
+### Record the release
 
 Update the existing release documentation:
 
+- Set `stable_release` in `deploy/install-driver.sh` to `vX.Y.Z` only after
+  the tag and the released driver images are available. Do not select an RC
+  or bump this pin for a chart-only release.
 - In `README.md`, derive the `main branch` row and new `vX.Y.Z` row from the
   stable tag's deploy manifests and chart configuration, and update the
   surrounding flavor text accordingly. The release rows need not already exist
@@ -484,7 +495,7 @@ gh release create vX.Y.Z --verify-tag --title "vX.Y.Z" \
   --generate-notes
 ```
 
-## Step 8 - Update development's published records
+## Step 8 - Update development's published records and install default
 
 After the `main` publication PR merges, create a documentation branch from the
 current `development` branch:
@@ -497,6 +508,7 @@ git switch -c document-vX.Y.Z-release
 
 Update the existing tables and examples:
 
+- Set only the installer `stable_release` pin to the same tag as `main`.
 - Copy the published flavor text, updated `main branch` row, and new `vX.Y.Z`
   row in `README.md` from `main`. Keep the current `development branch` row.
 - Copy the new `A.B.C` to `vX.Y.Z` row and recommended `CHART_VERSION=A.B.C`
@@ -508,10 +520,9 @@ Update the existing tables and examples:
   `deploy/README-distribution-specific.md`, `docs/csi-debug.md`,
   `docs/csi-dev.md`, and `test/integration_dalec/README.md` on `main`.
 
-The resulting PR is documentation-only. Do not copy release-pinned deploy
-manifests or overwrite the development image version, source chart, or newer
-product changes. Review the full diff and run the canonical validation. Open
-the normal reviewed PR to `development`.
+Do not copy release-pinned deploy manifests or overwrite the development image
+version, source chart, or newer product changes. Review the full diff and run
+the canonical validation. Open the normal reviewed PR to `development`.
 
 ## Chart-only releases
 

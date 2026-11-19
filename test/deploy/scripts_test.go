@@ -34,6 +34,8 @@ func TestNamespaceGuards(t *testing.T) {
 		partOfNS     string
 		legacyNS     string
 		discoveryErr string
+		helmRelease  string
+		legacyNode   string
 		force        string
 		defaultNS    bool
 		installErr   string
@@ -50,12 +52,14 @@ func TestNamespaceGuards(t *testing.T) {
 		{name: "multiple namespaces", driver: "present", nameNS: "azurelustre-system\nother", installErr: "already installed", uninstallErr: "workloads exist"},
 		{name: "mixed label generations", nameNS: "azurelustre-system", legacyNS: "other", installErr: "already installed", uninstallErr: "workloads exist"},
 		{name: "orphan CSIDriver", driver: "present", installErr: "install namespace cannot be determined"},
-		{name: "CSIDriver discovery failure", discoveryErr: "driver", installErr: "discovery failed"},
+		{name: "CSIDriver discovery failure", discoveryErr: "driver", installErr: "discovery failed", uninstallErr: "discovery failed"},
 		{name: "name discovery failure", discoveryErr: "name", installErr: "discovery failed", uninstallErr: "discovery failed"},
 		{name: "part of discovery failure", discoveryErr: "part-of", installErr: "discovery failed", uninstallErr: "discovery failed"},
 		{name: "legacy discovery failure", discoveryErr: "legacy", installErr: "discovery failed", uninstallErr: "discovery failed"},
 		{name: "explicit force cleanup", nameNS: "other", force: "1", installErr: "already installed"},
 		{name: "force does not hide discovery errors", discoveryErr: "name", force: "1", installErr: "discovery failed", uninstallErr: "discovery failed"},
+		{name: "Helm-owned CSIDriver", helmRelease: "azurelustre", uninstallErr: "belongs to Helm release azurelustre"},
+		{name: "unlabeled legacy node requires legacy cleanup", legacyNode: "csi-azurelustre-node\t", uninstallErr: "Unlabeled legacy DaemonSet"},
 	}
 
 	root, err := filepath.Abs("../..")
@@ -80,6 +84,8 @@ func TestNamespaceGuards(t *testing.T) {
 					t.Setenv("TEST_PART_OF_NS", tt.partOfNS)
 					t.Setenv("TEST_LEGACY_NS", tt.legacyNS)
 					t.Setenv("TEST_DISCOVERY_ERROR", tt.discoveryErr)
+					t.Setenv("TEST_HELM_RELEASE", tt.helmRelease)
+					t.Setenv("TEST_LEGACY_NODE", tt.legacyNode)
 					t.Setenv("TEST_MUTATIONS", log)
 
 					args := []string{filepath.Join(root, "deploy", script+"-driver.sh")}
@@ -103,18 +109,21 @@ func TestNamespaceGuards(t *testing.T) {
 					require.NoError(t, runErr, "%s", output)
 					mutations, readErr := os.ReadFile(log) // #nosec G304 -- log path is inside t.TempDir
 					require.NoError(t, readErr)
-					require.Contains(t, string(mutations), "namespace: "+namespace)
-					if !tt.defaultNS {
-						require.NotContains(t, string(mutations), "namespace: kube-system")
-					}
 					if script == "install" {
+						require.Contains(t, string(mutations), "namespace: "+namespace)
+						if !tt.defaultNS {
+							require.NotContains(t, string(mutations), "namespace: kube-system")
+						}
 						applies := 9
 						if tt.defaultNS {
 							applies = 8
 						}
 						require.Equal(t, applies, strings.Count(string(mutations), "apply -f -\n"))
 					} else {
-						require.Equal(t, 8, strings.Count(string(mutations), "delete -f - --ignore-not-found\n"))
+						require.Contains(t, string(mutations), "delete -n "+namespace+" --ignore-not-found deployment/csi-azurelustre-controller")
+						require.Contains(t, string(mutations), "daemonset/csi-azurelustre-node-noble")
+						require.Contains(t, string(mutations), "clusterrolebinding/csi-azurelustre-provisioner-binding") // v0.7.0 name
+						require.NotRegexp(t, `\b(pv|pvc|persistentvolumes?|persistentvolumeclaims?|storageclasses?)/`, string(mutations))
 					}
 				})
 			}
@@ -122,7 +131,137 @@ func TestNamespaceGuards(t *testing.T) {
 	}
 }
 
+func TestInstallSourceVerificationErrors(t *testing.T) {
+	const remote = "https://example.invalid/driver"
+	checkout := t.TempDir()
+	localInstaller := filepath.Join(checkout, "deploy", "install-driver.sh")
+	require.NoError(t, os.MkdirAll(localInstaller, 0o700)) // Exists, but is a directory.
+	t.Setenv("TEST_CHECKOUT", checkout)
+
+	for _, test := range []struct{ name, source, expectedStderr string }{
+		{
+			name:           "remote timeout",
+			source:         remote,
+			expectedStderr: "curl: (28) Operation timed out\nError: Could not verify the installer at " + remote + "/deploy/install-driver.sh.",
+		},
+		{
+			name:           "local installer is not a regular file",
+			source:         "local",
+			expectedStderr: "Error: Expected a regular installer file at " + localInstaller + ".",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("TEST_SOURCE", test.source)
+			cmd := exec.CommandContext(t.Context(), "bash", "-c", `
+git() { printf '%s\n' "$TEST_CHECKOUT"; }
+curl() { echo 'curl: (28) Operation timed out' >&2; return 28; }
+kubectl() { echo 'unexpected kubectl call' >&2; exit 99; }
+source ../../deploy/install-driver.sh "$TEST_SOURCE"
+`)
+			stdout, err := cmd.Output()
+			var exitErr *exec.ExitError
+			require.ErrorAs(t, err, &exitErr)
+			require.Equal(t, 1, exitErr.ExitCode())
+			require.Equal(t, test.expectedStderr, strings.TrimSpace(string(exitErr.Stderr)))
+			require.Empty(t, string(stdout), "a source failure is not a usage error")
+		})
+	}
+}
+
+func TestInstallReleaseSelection(t *testing.T) {
+	tests := []struct {
+		name            string
+		args            []string
+		expectedRef     string
+		missing         bool
+		namespace       string
+		rejectNamespace bool
+	}{
+		{name: "legacy patch rejects custom namespace", args: []string{"v0.7.1"}, namespace: "azurelustre-system", rejectNamespace: true},
+		{name: "next minor honors custom namespace", args: []string{"v0.8.0"}, namespace: "azurelustre-system", expectedRef: "v0.8.0"},
+		{name: "downloaded script without arguments"},
+		{name: "main selects the default release", args: []string{"main"}},
+		{name: "explicit release", args: []string{"v0.4.0"}, expectedRef: "v0.4.0"},
+		{name: "unavailable release does not mutate cluster", args: []string{"v99.0.0"}, expectedRef: "v99.0.0", missing: true},
+	}
+	script, err := filepath.Abs("../../deploy/install-driver.sh")
+	require.NoError(t, err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "curl"), []byte(fakeReleaseCurl), 0o700)) // #nosec G306 -- executable test stub in t.TempDir
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "kubectl"), []byte(fakeKubectl), 0o700))  // #nosec G306 -- executable test stub in t.TempDir
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("NAMESPACE", tt.namespace)
+			t.Setenv("TEST_RELEASE_INSTALLER", script)
+			t.Setenv("TEST_MISSING", "")
+			if tt.missing {
+				t.Setenv("TEST_MISSING", "1")
+			}
+			t.Setenv("TEST_DOWNLOADS", filepath.Join(dir, "downloads"))
+			t.Setenv("TEST_MUTATIONS", filepath.Join(dir, "mutations"))
+			for _, name := range []string{"TEST_DRIVER", "TEST_NAME_NS", "TEST_PART_OF_NS", "TEST_LEGACY_NS", "TEST_DISCOVERY_ERROR", "TEST_HELM_RELEASE", "TEST_LEGACY_NODE"} {
+				t.Setenv(name, "")
+			}
+			cmd := exec.CommandContext(t.Context(), "bash", append([]string{script}, tt.args...)...) // #nosec G204 -- only runs the repository installer
+			cmd.Dir = dir                                                                            // No checkout or manifests next to the working directory.
+			output, runErr := cmd.CombinedOutput()
+			fixtures, err := os.OpenRoot(dir)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, fixtures.Close()) })
+			downloads, err := fixtures.ReadFile("downloads")
+			if tt.rejectNamespace {
+				require.Error(t, runErr)
+				require.Contains(t, string(output), tt.args[0]+" does not support a custom namespace")
+				require.ErrorIs(t, err, os.ErrNotExist, "must reject before downloading the release installer")
+				_, err = fixtures.Stat("mutations")
+				require.ErrorIs(t, err, os.ErrNotExist)
+				return
+			}
+			require.NoError(t, err)
+			const upstream = "https://raw.githubusercontent.com/kubernetes-sigs/azurelustre-csi-driver/"
+			downloaded := strings.Split(strings.TrimSpace(string(downloads)), "\n")
+			require.NotEmpty(t, downloaded)
+			if tt.expectedRef == "" {
+				require.Regexp(t, `/refs/tags/v[0-9]+\.[0-9]+\.[0-9]+/deploy/install-driver\.sh$`, downloaded[0])
+			} else {
+				require.Equal(t, upstream+"refs/tags/"+tt.expectedRef+"/deploy/install-driver.sh", downloaded[0])
+			}
+			if tt.missing {
+				require.Error(t, runErr, "%s", output)
+				require.Contains(t, string(output), "Could not download the installer for release")
+				_, err := fixtures.Stat("mutations")
+				require.ErrorIs(t, err, os.ErrNotExist)
+				return
+			}
+			require.NoError(t, runErr, "%s", output)
+			// Returning the current script as the tagged payload exercises re-entry.
+			// It must apply manifests from the same tag rather than delegate again.
+			releaseDir := strings.TrimSuffix(downloaded[0], "install-driver.sh")
+			require.Contains(t, downloaded, releaseDir+"csi-azurelustre-controller.yaml")
+			require.NotContains(t, downloaded, upstream+"main/deploy/csi-azurelustre-controller.yaml")
+			if tt.namespace != "" {
+				mutations, readErr := fixtures.ReadFile("mutations")
+				require.NoError(t, readErr)
+				require.Contains(t, string(mutations), "namespace: "+tt.namespace)
+			}
+		})
+	}
+}
+
 const (
+	fakeReleaseCurl = `#!/usr/bin/env bash
+set -euo pipefail
+url="${@: -1}"
+printf '%s\n' "${url}" >>"${TEST_DOWNLOADS}"
+if [[ "$1" == -fsSL && "${2:-}" == --max-time ]]; then
+  # A second script download would be recursive delegation.
+  [[ "${TEST_MISSING}" != 1 && "$(wc -l <"${TEST_DOWNLOADS}")" == 1 && "$4" == --output ]]
+  cp "${TEST_RELEASE_INSTALLER}" "$5"
+elif [[ "$1" != -fsSLI ]]; then
+  printf 'kind: Deployment\nmetadata:\n  namespace: kube-system\n'
+fi
+`
 	// Reject unexpected reads so tests cannot silently miss a discovery path.
 	fakeKubectl = `#!/usr/bin/env bash
 set -euo pipefail
@@ -135,7 +274,9 @@ if [[ "$1" == get ]]; then
         echo "discovery failed" >&2
         exit 1
       fi
-      if [[ -n "${TEST_DRIVER}" ]]; then
+      if [[ "$5" == -o=jsonpath=* ]]; then
+        printf '%s' "${TEST_HELM_RELEASE}"
+      elif [[ -n "${TEST_DRIVER}" ]]; then
         echo csidriver.storage.k8s.io/azurelustre.csi.azure.com
       fi
       ;;
@@ -163,7 +304,8 @@ if [[ "$1" == get ]]; then
       printf '%s\n' "${namespaces}"
       ;;
     configmap) exit 1 ;;
-    daemonsets.apps|persistentvolumes) ;;
+    daemonsets.apps) printf '%s' "${TEST_LEGACY_NODE}" ;;
+    persistentvolumes) ;;
     *) echo "unexpected read: $*" >&2; exit 1 ;;
   esac
   exit 0

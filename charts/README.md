@@ -141,10 +141,11 @@ For an in-place upgrade that preserves PVCs/PVs, use [Upgrade](#upgrade) instead
        helm uninstall "${RELEASE}" -n "${NAMESPACE}" --wait --timeout 6m
 
    Keep the timeout longer than the hook Job deadline (default five minutes).
-   For a manifest installation, run `./deploy/uninstall-driver.sh` from the
-   matching checkout; it targets the default driver in `kube-system`, not the
-   variables above. For an [Azure-managed extension](#azure-managed-extensions),
-   use the extension deletion path instead.
+   For a manifest installation, run the maintained `deploy/uninstall-driver.sh`.
+   It does not need the installed release's checkout. It targets the default
+   driver in `kube-system` unless `NAMESPACE` is set. For an
+   [Azure-managed extension](#azure-managed-extensions), use the extension
+   deletion path instead.
 
 5. **Verify removal.** For direct Helm:
 

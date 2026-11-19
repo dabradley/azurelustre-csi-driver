@@ -17,8 +17,6 @@
 set -euo pipefail
 
 readonly driver_name="azurelustre.csi.azure.com"
-repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-readonly repo
 
 usage() {
   echo "Usage: $0 [--force]"
@@ -65,28 +63,28 @@ fi
 # time (defaults to kube-system). Override via NAMESPACE=<ns>.
 NAMESPACE="${NAMESPACE:-kube-system}"
 
-# Delete a manifest, rewriting its `namespace: kube-system` references to the
-# configured NAMESPACE so namespaced objects are removed from the right place.
-function delete_manifest {
-  local src="$1"
-  sed "s/namespace: kube-system/namespace: ${NAMESPACE}/g" "${src}" \
-    | kubectl delete -f - --ignore-not-found
-}
+# Check the cluster-scoped driver too, in case Helm removed the workloads
+# but left its release's CSIDriver object behind.
+helm_release="$(kubectl get csidrivers.storage.k8s.io "${driver_name}" \
+  --ignore-not-found -o='jsonpath={.metadata.annotations.meta\.helm\.sh/release-name}')"
+if [[ -n "${helm_release}" ]]; then
+  echo "ERROR: ${driver_name} belongs to Helm release ${helm_release}. Use the Helm or AKS extension uninstall procedure." >&2
+  exit 1
+fi
 
-# The manifests include cluster-scoped, cluster-global singletons (the CSIDriver
-# object and ClusterRole/ClusterRoleBinding) that a live install in ANOTHER
-# namespace depends on. Always check all namespaces, even if the target namespace
-# has a controller. Include node-only/partial installs and legacy labels, and let
-# discovery errors abort before deleting anything. FORCE=1 overrides conflicts,
-# not failed discovery.
+# Other namespaces can still depend on the cluster-scoped resources.
 existing_ns=""
 for selector in \
   "app.kubernetes.io/name=azurelustre-csi-driver" \
   "app.kubernetes.io/part-of=azurelustre-csi-driver" \
   "app in (csi-azurelustre-controller,csi-azurelustre-node)"; do
-  namespaces="$(kubectl get deployments.apps,daemonsets.apps,pods --all-namespaces \
-    -l "${selector}" -o jsonpath='{range .items[*]}{.metadata.namespace}{"\n"}{end}')"
-  existing_ns+="${namespaces}"$'\n'
+  workloads="$(kubectl get deployments.apps,daemonsets.apps,pods --all-namespaces \
+    -l "${selector}" -o jsonpath='{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.labels.app\.kubernetes\.io/managed-by}{"\n"}{end}')"
+  if grep -q $'\tHelm$' <<<"${workloads}"; then
+    echo "ERROR: Helm-managed Azure Lustre CSI workloads exist. Use the Helm or AKS extension uninstall procedure." >&2
+    exit 1
+  fi
+  existing_ns+="$(cut -f 1 <<<"${workloads}")"$'\n'
 done
 other_ns="$(printf '%s' "${existing_ns}" | sort -u | sed '/^$/d' \
   | grep -Fvx -- "${NAMESPACE}" || true)"
@@ -97,29 +95,43 @@ if [[ -n "${other_ns}" && "${FORCE:-0}" != "1" ]]; then
   exit 1
 fi
 
-for i in $(kubectl get daemonsets.apps -n "${NAMESPACE}" -l app=csi-azurelustre-node -o name); do
-  kubectl delete -n "${NAMESPACE}" "${i}"
-done
+legacy_node="$(kubectl get daemonsets.apps csi-azurelustre-node -n "${NAMESPACE}" \
+  --ignore-not-found -o jsonpath='{.metadata.name}{"\t"}{.metadata.labels.app}')"
+if [[ -n "${legacy_node}" && "${legacy_node}" != $'csi-azurelustre-node\tcsi-azurelustre-node' ]]; then
+  echo "ERROR: Unlabeled legacy DaemonSet csi-azurelustre-node exists in ${NAMESPACE}." >&2
+  echo "Follow the uninstall instructions for your installed release before reinstalling." >&2
+  exit 1
+fi
 
-echo "Uninstalling Azure Lustre CSI driver, repo: ${repo}, namespace: ${NAMESPACE} ..."
-delete_manifest "${repo}/csi-azurelustre-controller.yaml"
-delete_manifest "${repo}/pdb-csi-azurelustre-controller.yaml"
-delete_manifest "${repo}/csi-azurelustre-node-jammy.yaml"
-delete_manifest "${repo}/csi-azurelustre-node-noble.yaml"
-delete_manifest "${repo}/csi-azurelustre-node-azurelinux3.yaml"
-delete_manifest "${repo}/csi-azurelustre-driver.yaml"
-delete_manifest "${repo}/rbac-csi-azurelustre-controller.yaml"
-delete_manifest "${repo}/rbac-csi-azurelustre-node.yaml"
-kubectl delete configmap csi-azurelustre-entrypoint -n "${NAMESPACE}" --ignore-not-found
+echo "Uninstalling Azure Lustre CSI driver from namespace ${NAMESPACE} ..."
+if [[ -n "${legacy_node}" ]]; then
+  kubectl delete daemonset/csi-azurelustre-node -n "${NAMESPACE}" --ignore-not-found
+fi
+kubectl delete -n "${NAMESPACE}" --ignore-not-found \
+  deployment/csi-azurelustre-controller \
+  poddisruptionbudget/csi-azurelustre-controller \
+  daemonset/csi-azurelustre-node-jammy \
+  daemonset/csi-azurelustre-node-noble \
+  daemonset/csi-azurelustre-node-azurelinux3 \
+  configmap/csi-azurelustre-entrypoint \
+  rolebinding/csi-azurelustre-csi-provisioner-role-cfg \
+  role/csi-azurelustre-external-provisioner-cfg \
+  serviceaccount/csi-azurelustre-controller-sa \
+  serviceaccount/csi-azurelustre-node-sa
 
-# Clean up legacy RBAC resources from older installs.
-# Controller provisioner role/binding were renamed (added csi- prefix) after v0.4.0.
-kubectl delete clusterrole azurelustre-external-provisioner-role --ignore-not-found
-kubectl delete clusterrolebinding azurelustre-csi-provisioner-binding --ignore-not-found
-# Secret RBAC resources were removed after v0.4.0.
-kubectl delete clusterrole csi-azurelustre-controller-secret-role --ignore-not-found
-kubectl delete clusterrolebinding csi-azurelustre-controller-secret-binding --ignore-not-found
-kubectl delete clusterrole csi-azurelustre-node-secret-role --ignore-not-found
-kubectl delete clusterrolebinding csi-azurelustre-node-secret-binding --ignore-not-found
+# Include provisioner and secret RBAC names used by older manifest releases.
+kubectl delete --ignore-not-found \
+  "csidriver/${driver_name}" \
+  clusterrolebinding/csi-azurelustre-csi-provisioner-binding \
+  clusterrole/csi-azurelustre-external-provisioner-role \
+  clusterrolebinding/csi-azurelustre-node-binding \
+  clusterrole/csi-azurelustre-node-role \
+  clusterrolebinding/azurelustre-csi-provisioner-binding \
+  clusterrole/azurelustre-external-provisioner-role \
+  clusterrolebinding/csi-azurelustre-provisioner-binding \
+  clusterrolebinding/csi-azurelustre-controller-secret-binding \
+  clusterrole/csi-azurelustre-controller-secret-role \
+  clusterrolebinding/csi-azurelustre-node-secret-binding \
+  clusterrole/csi-azurelustre-node-secret-role
 
 echo 'Uninstalled Azure Lustre CSI driver successfully.'
