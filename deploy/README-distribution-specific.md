@@ -66,11 +66,11 @@ at runtime via the `AZURELUSTRE_CSI_ROLE` environment variable:
    `amlfs-lustre-client-*` metapackage, loads the Lustre kernel modules into the
    shared host kernel, configures LNet, then runs an LNet-config reconcile loop
    for the life of the pod. Its `startupProbe` gates the remaining containers
-   until LNet is up, and on termination its `SIGTERM` handler unloads the
-   modules so nothing is left behind on the host. The unload is best effort: the
-   kernel refuses to remove modules that are still in use, so on a node with a
-   mounted Lustre filesystem the modules stay resident and the loader logs a
-   `WARNING:`.
+   until the generation matches and the client and LNet are healthy. A
+   compatible loaded client can pass this probe with userspace installed
+   even if the replacement kernel package is unavailable. The loader retries
+   that package and leaves the working stack in place. After package setup,
+   termination attempts a best-effort idle unload; it never forces removal.
 2. **`azurelustre`** — the CSI driver (`AZURELUSTRE_CSI_ROLE=driver`). Installs
    only the kernel-agnostic userspace tools, then serves the CSI gRPC socket.
 3. **`liveness-probe`** and **`node-driver-registrar`** — the standard

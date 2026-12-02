@@ -13,9 +13,13 @@ and CSI driver name:
 
 **Compatible releases:** When both versions support idle client upgrades
 (after v0.7.0), the node pods roll normally. A busy node keeps serving
-existing **and new** mounts with its loaded Lustre client. If the target
-build differs, the loader switches after the last mount and local Lustre
-cleanup finish. A permanent mount can keep the old build running indefinitely.
+existing **and new** mounts with its loaded Lustre client. If the replacement
+kernel package is missing but the userspace tools install and the resident
+client is healthy, keep workloads running: the loader retries the package
+without blocking mounts. It switches once the target is available and the last
+mount and local Lustre cleanup finish. A cold node with no loaded client still
+needs the kernel package to mount. A permanent mount can keep the old build
+running indefinitely.
 For an urgent fix, relocate or stop consumers on the affected node and
 [check the loaded build](./csi-debug.md#check-loaded-client-versions).
 A completed rollout is not proof the fix is active.

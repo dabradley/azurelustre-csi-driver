@@ -31,7 +31,7 @@ func loaderFixture(t *testing.T) func(string) {
 	t.Helper()
 	root := t.TempDir()
 	bin := filepath.Join(root, "bin")
-	for _, sub := range []string{"bin", "state", "sys/lustre", "sys/lnet", "sys/obdclass"} {
+	for _, sub := range []string{"bin", "state", "sys/lustre", "sys/lnet", "sys/ksocklnd", "sys/mgc", "sys/obdclass"} {
 		require.NoError(t, os.MkdirAll(filepath.Join(root, sub), 0o700))
 	}
 	for _, name := range []string{"flock", "timeout", "cat", "rm", "rmdir", "mkdir", "mv", "date", "sleep", "stat", "touch"} {
@@ -46,7 +46,7 @@ func loaderFixture(t *testing.T) func(string) {
 		"lustre_rmmod": `[[ -f "$ROOT/state/activation-incomplete" ]]
 echo unload >>"$ROOT/actions"
 rm -f -- "$ROOT/sys/lustre/refcnt" "$ROOT/sys/lustre/version"
-for m in lustre obdclass lnet; do
+for m in lustre mgc obdclass ksocklnd lnet; do
   if [[ "$m" == lnet && -e "$ROOT/leave-lnet" ]]; then continue; fi
   [[ ! -d "$ROOT/sys/$m" ]] || rmdir -- "$ROOT/sys/$m"
 done`,
@@ -56,7 +56,7 @@ echo health >>"$ROOT/actions"
 	} {
 		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/bash\nset -eu\n"+stub+"\n"), 0o700)) // #nosec G306 -- executable test stub in t.TempDir
 	}
-	for name, value := range map[string]string{"sys/lustre/version": "old\n", "sys/lustre/refcnt": "0\n", "devices": "", "actions": "", "package": "2.17.0_28_gnew\n"} {
+	for name, value := range map[string]string{"sys/lustre/version": "old\n", "sys/lustre/refcnt": "0\n", "state/mount-state-generation": "1\n", "devices": "", "actions": "", "package": "2.17.0_28_gnew\n"} {
 		require.NoError(t, os.WriteFile(filepath.Join(root, name), []byte(value), 0o600))
 	}
 	return func(scenario string) {
@@ -73,7 +73,7 @@ load_lnet() {
     return 1
   fi
   echo load >>"$ROOT/actions"
-  mkdir -p "$module_dir/lustre" "$module_dir/lnet" "$module_dir/obdclass"
+  mkdir -p "$module_dir/lustre" "$module_dir/lnet" "$module_dir/ksocklnd" "$module_dir/mgc" "$module_dir/obdclass"
   wanted_module_version >"$module_dir/lustre/version"
   echo 0 >"$module_dir/lustre/refcnt"
 }
@@ -112,11 +112,12 @@ check_loader_liveness
 func TestLoaderStartupRefusesForeignBusyMountsEvenWithTheTargetModule(t *testing.T) {
 	run := loaderFixture(t)
 	run(`
+rm -- "$client_dir/mount-state-generation"
 wanted_module_version >"$module_dir/lustre/version"
 echo 1 >"$module_dir/lustre/refcnt"
 RECONCILE_INTERVAL_SECONDS=30
 mountpoint() { [[ "$1" == -q && "$2" == "$client_dir" ]]; }
-install_lustre_client() { [[ "$1" == full ]]; }
+install_lustre_client() { [[ "$1" == utils ]]; }
 for previous in unrecorded 2; do
   if [[ "$previous" == 2 ]]; then echo 2 >"$client_dir/mount-state-generation"; fi
   # Stop at the first startup retry. Any activation or LNet repair before it is a failure.
@@ -146,7 +147,8 @@ try_client_lock -x activate_client startup
 func TestLoaderGenerationSurvivesRestartAndPermitsCompatibleBusyClient(t *testing.T) {
 	run := loaderFixture(t)
 	run(`
-rm -r -- "$module_dir/lustre" "$module_dir/lnet" "$module_dir/obdclass"
+rm -- "$client_dir/mount-state-generation"
+rm -r -- "$module_dir/lustre" "$module_dir/lnet" "$module_dir/ksocklnd" "$module_dir/mgc" "$module_dir/obdclass"
 try_client_lock -x claim_mount_generation
 try_client_lock -x activate_client startup
 check_mount_generation
@@ -160,6 +162,69 @@ check_mount_generation
 rc=0; try_client_lock -x activate_client startup || rc=$?
 [[ "$rc" == 75 && ! -e "$client_dir/activation-incomplete" ]]
 [[ "$(loaded_lustre_version)" == 2.17.0_28_gnew && "$(cat "$ROOT/actions")" == $'load\nhealth' ]]
+`)
+}
+
+func TestLoaderStartupServesCompatibleClientWhileKernelPackageIsMissing(t *testing.T) {
+	run := loaderFixture(t)
+	run(`
+echo 1 >"$client_dir/mount-state-generation"
+echo 1 >"$module_dir/lustre/refcnt"
+rm -- "$ROOT/package"
+osFamily=ubuntu
+RECONCILE_INTERVAL_SECONDS=30
+mountpoint() { [[ "$1" == -q && "$2" == "$client_dir" ]]; }
+setup_pmc_repo() { :; }
+prepare_depmod_stub() { :; }
+uname() { echo test-kernel; }
+sleep() { :; }
+function /app/useAzureAptMirror.sh() {
+  # A slow repository must not hold off new CSI operations.
+  flock -xn "$client_dir/lustre-client.lock" cat /dev/null || { echo "Package download held the client lock"; exit 1; }
+  [[ "$1" == --download && "$2" =~ ^[1-9][0-9]*$ ]] || { echo "Unexpected mirror arguments: $*"; exit 1; }
+  shift 2
+  if [[ "$1" == amlfs-lustre-client-2.17.0-28-gnew=test-kernel ]]; then
+    : >"$ROOT/refreshed"
+    [[ -e "$ROOT/published" ]] || return 1
+  fi
+  printf '%s\n' "$*" >"$ROOT/cached"
+}
+install_pkg() {
+  flock -xn "$client_dir/lustre-client.lock" cat /dev/null || { echo "Package install held the client lock"; exit 1; }
+  [[ -f "$ROOT/cached" && "$(<"$ROOT/cached")" == "$*" ]] || { echo "Tried to install uncached packages: $*"; exit 1; }
+  case "$1" in
+    lustre-client-2.17.0-28-gnew) : >"$ROOT/utils";;
+    amlfs-lustre-client-2.17.0-28-gnew=test-kernel)
+      wanted_module_version >"$ROOT/package";;
+    *) echo "Unexpected package: $*"; exit 1;;
+  esac
+}
+cycle=0
+reconcile_and_wait() {
+  echo "Cycle $cycle: loaded=$(loaded_lustre_version), refs=$(lustre_module_refcnt)"
+  check_mount_generation
+  [[ -f "$ROOT/utils" && ! -e "$client_dir/activation-incomplete" ]]
+  case "$cycle" in
+    0) # Busy startup: the resident stack is available to other lock holders.
+      [[ "$(loaded_lustre_version)" == old && "$(lustre_module_refcnt)" == 1 && ! -s "$ROOT/actions" ]]
+      try_client_lock -s cat "$module_dir/lustre/version"
+      echo 0 >"$module_dir/lustre/refcnt";;
+    1) # Even when idle, don't discard the working client before its replacement exists.
+      [[ "$(loaded_lustre_version)" == old && ! -s "$ROOT/actions" && -e "$ROOT/refreshed" ]]
+      echo 1 >"$module_dir/lustre/refcnt"
+      : >"$ROOT/published";;
+    2) # The package has arrived but a new workload holds the resident module.
+      [[ -f "$ROOT/package" && "$(loaded_lustre_version)" == old && ! -s "$ROOT/actions" ]]
+      echo 0 >"$module_dir/lustre/refcnt";;
+    3)
+      [[ "$(loaded_lustre_version)" == "$(wanted_module_version)" && "$(cat "$ROOT/actions")" == $'unload\nload\nhealth' ]]
+      exit 0;;
+    *) echo "Loader did not activate the available target"; exit 1;;
+  esac
+  cycle=$((cycle + 1))
+}
+run_loader
+echo "Loader exited before activation"; exit 1
 `)
 }
 
@@ -192,10 +257,17 @@ rc=0; try_client_lock -x activate_client running || rc=$?
 [[ "$rc" == 1 && -e "$client_dir/activation-incomplete" ]]
 `)
 	run(`
-rm -- "$ROOT/fail-health"
-try_client_lock -x activate_client startup
-[[ "$(loaded_lustre_version)" == "$(wanted_module_version)" && ! -e "$client_dir/activation-incomplete" ]]
-[[ "$(cat "$ROOT/actions")" == $'unload\nload\nhealth\nload\nhealth' ]]
+rm -- "$ROOT/fail-health" "$ROOT/package"
+mountpoint() { [[ "$1" == -q && "$2" == "$client_dir" ]]; }
+install_lustre_client() { [[ "$1" == utils ]]; }
+fetch_kernel_package() { echo 'A healthy resident target must not wait for the kmod' >&2; exit 1; }
+reconcile_and_wait() {
+  [[ "$(loaded_lustre_version)" == "$(wanted_module_version)" && ! -e "$client_dir/activation-incomplete" ]]
+  [[ "$(cat "$ROOT/actions")" == $'unload\nload\nhealth\nhealth' ]]
+  exit 0
+}
+run_loader
+exit 1
 `)
 }
 

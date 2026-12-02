@@ -74,6 +74,11 @@ function add_net_interfaces() {
   done
 }
 
+# A warm loader can configure resident modules without their files in its container.
+function load_missing_module() {
+  [[ -d "${module_dir}/$1" ]] || modprobe -v "$@"
+}
+
 # load_lnet loads the LNet/Lustre client kernel modules and configures the LNet
 # tcp network. The loader calls it under the exclusive client lock.
 function load_lnet() {
@@ -99,8 +104,8 @@ function load_lnet() {
 
   if [[ "${init_lnet}" == "true" ]]; then
     echo "$(date -u) Loading the LNet."
-    modprobe -v lnet || return 1
-    modprobe -v ksocklnd skip_mr_route_setup=1 || return 1
+    load_missing_module lnet || return 1
+    load_missing_module ksocklnd skip_mr_route_setup=1 || return 1
     timeout 10 lnetctl lnet configure || return 1
 
     add_net_interfaces || return 1
@@ -109,8 +114,8 @@ function load_lnet() {
   fi
 
   echo "$(date -u) Enabling Lustre client kernel modules."
-  modprobe -v mgc || return 1
-  modprobe -v lustre || return 1
+  load_missing_module mgc || return 1
+  load_missing_module lustre || return 1
 
   echo "$(date -u) Enabled Lustre client kernel modules."
 }
@@ -251,6 +256,30 @@ function target_prepared() {
   done
 }
 
+function target_loaded() {
+  local module
+  [[ "$(loaded_lustre_version)" == "$(wanted_module_version)" ]] || return 1
+  for module in lnet ksocklnd mgc lustre; do
+    [[ -d "${module_dir}/${module}" ]] || return 1
+  done
+}
+
+# Called under a shared lock, both immediately after loading and after a restart.
+function verify_activation() {
+  check_mount_generation || return 1
+  if [[ ! -e "${client_dir}/activation-incomplete" ]] || ! target_loaded; then
+    echo "Lustre activation state changed before verification; the loader will retry."
+    return 1
+  fi
+  # The parent owns the lock; a probe subprocess must not keep it alive.
+  timeout -k 1s 10s "${client_probe}" --locked 9>&- || {
+    echo "Lustre $(wanted_module_version) health check failed (exit $?, 10s timeout); the loader will retry."
+    return 1
+  }
+  rm -f -- "${client_dir}/activation-incomplete" || return 1
+  echo "$(date -u) Activated and verified Lustre client $(wanted_module_version)."
+}
+
 function unload_client() {
   : >"${client_dir}/activation-incomplete" || return 1
   timeout -k 1 "$1" lustre_rmmod && ! stack_loaded
@@ -262,12 +291,15 @@ function activate_client() {
   local loaded wanted
   loaded=$(loaded_lustre_version) || return 1
   wanted=$(wanted_module_version)
-  if [[ "${loaded}" == "${wanted}" && ! -e "${client_dir}/activation-incomplete" ]]; then
+  if [[ ! -e "${client_dir}/activation-incomplete" ]] && target_loaded; then
     if [[ "$1" == startup ]]; then load_lnet || return 1; fi
     return 0
   fi
   if [[ "${loaded}" != "${wanted}" ]] && stack_loaded && ! client_idle; then return 75; fi
-  target_prepared || { echo "Target Lustre modules for ${wanted} are not ready; leaving the running stack alone."; return 1; }
+  if ! target_loaded && ! target_prepared; then
+    echo "Target Lustre modules for ${wanted} are not ready; leaving the running stack alone."
+    return 1
+  fi
   if [[ "${loaded}" != "${wanted}" ]] && stack_loaded; then
     unload_client 15 || { echo "Could not finish unloading Lustre; the loader will retry."; return 1; }
   fi
@@ -277,17 +309,7 @@ function activate_client() {
   # Conversion is not atomic. Recheck what we are verifying after taking
   # the shared lock. The marker still blocks fresh mounts, but not unmounts.
   flock -s -n -E 75 9 || return $?
-  if [[ ! -e "${client_dir}/activation-incomplete" || "$(loaded_lustre_version)" != "${wanted}" ]]; then
-    echo "Lustre activation state changed before verifying ${wanted}; the loader will retry."
-    return 1
-  fi
-  # The parent owns the lock; a probe subprocess must not keep it alive.
-  timeout -k 1s 10s "${client_probe}" --locked 9>&- || {
-    echo "Lustre ${wanted} health check failed (exit $?, 10s timeout); the loader will retry."
-    return 1
-  }
-  rm -f -- "${client_dir}/activation-incomplete" || return 1
-  echo "$(date -u) Activated and verified Lustre client ${wanted}."
+  verify_activation
 }
 
 function stop_idle_client() {
@@ -398,9 +420,7 @@ function lustre_module_refcnt() {
   fi
 }
 
-# check_loaded_module_version warns when the running kernel module is not the
-# version this container installed, which means mounts on this node use the
-# resident module rather than the one just installed.
+# Report the resident version even when the target package is not yet available.
 function check_loaded_module_version() {
   local loaded wanted
   loaded="$(loaded_lustre_version)"
@@ -410,7 +430,7 @@ function check_loaded_module_version() {
   elif [[ "${loaded}" != "${wanted}" ]]; then
     echo "$(date -u) WARNING: Lustre update pending: loaded ${loaded}, target ${wanted}. Mounts keep using ${loaded}; the loader retries when idle."
   else
-    echo "$(date -u) Running Lustre kernel module version ${loaded} matches the installed client."
+    echo "$(date -u) Running Lustre kernel module version ${loaded} matches the target."
   fi
 }
 
@@ -521,8 +541,8 @@ function full_package_spec() {
   fi
 }
 
-# utils_package_spec prints the kernel-agnostic userspace utils package(s) that
-# the driver installs. On Ubuntu the deb does not declare its libnl/libyaml
+# utils_package_spec prints the kernel-agnostic userspace packages. On Ubuntu
+# the deb does not declare its libnl/libyaml
 # runtime deps (needed by lnetctl), so they are named explicitly.
 function utils_package_spec() {
   if [[ "${osFamily}" == "azurelinux" ]]; then
@@ -619,19 +639,12 @@ function retry_install() {
   return 1
 }
 
-# install_lustre_client installs the package set for the role and logs the
-# outcome. It returns non-zero if the install could not be completed, and both
-# roles call it bare so errexit aborts the container: without the client
-# packages the loader cannot load the modules and the driver has no
-# mount.lustre, so opening the CSI socket anyway would advertise the node as
-# able to serve mounts that are guaranteed to fail. Exiting instead lets the
-# kubelet restart the container and retry.
-#   $1 - "full" (loader: kmod+kernel+utils) or "utils" (driver: userspace only)
+# Install the full kernel-pinned package on cold start, or just userspace to
+# work with a resident client. Both roles require their own userspace tools.
 function install_lustre_client() {
   local kind="$1"
   validate_client_version
   setup_pmc_repo
-
   local -a spec
   local on_failure=""
   if [[ "${kind}" == "full" ]]; then
@@ -664,21 +677,62 @@ function exec_csi_driver() {
   exec "$@"
 }
 
-# run_loader installs the full client, loads the kernel modules + LNet, then
-# reconciles LNet configuration for the life of the pod. It never execs the
-# CSI driver.
+function reconcile_and_wait() {
+  local rc
+  if try_client_lock -s reconcile_running_client; then :; else
+    rc=$?
+    if [[ "${rc}" != 75 ]]; then echo "$(date -u) LNet reconciliation did not complete this cycle; will retry."; fi
+  fi
+  # wait is interrupted by TERM; a foreground sleep would delay teardown.
+  sleep "${RECONCILE_INTERVAL_SECONDS}" &
+  wait $! || true
+}
+
+function fetch_kernel_package() {
+  local kernel_package
+  kernel_package=$(full_package_spec)
+  while true; do
+    if [[ "${osFamily}" == "ubuntu" ]]; then
+      # Refresh and download before the cache-only install, without evicting the resident client.
+      if retry_install "" "${kernel_package}"; then return 0; fi
+    elif install_pkg "${kernel_package}"; then
+      return 0
+    fi
+    echo "$(date -u) WARNING: Could not install ${kernel_package}. A healthy compatible client can still serve mounts; retrying the kernel package."
+    reconcile_and_wait
+    if [[ "${osFamily}" == "azurelinux" ]]; then
+      tdnf --refresh --disablerepo="*" --enablerepo="amlfs" --enablerepo="azurelinux-official-base" makecache ||
+        echo "$(date -u) Could not refresh RPM metadata; retrying with the available cache."
+    fi
+  done
+}
+
 function run_loader() {
-  local phase=startup rc
+  local phase=startup rc have_kernel_package=false
   # Never coordinate against a private container file with the same name.
   mountpoint -q "${client_dir}" || { echo "Missing node client state volume at ${client_dir}."; return 1; }
-  install_lustre_client "full"
-  until try_client_lock -x claim_mount_generation; do sleep "${RECONCILE_INTERVAL_SECONDS}"; done
+  if [[ -d "${module_dir}/lustre" ]]; then
+    install_lustre_client "utils"
+  else
+    install_lustre_client "full"
+    have_kernel_package=true
+  fi
+  until try_client_lock -s check_mount_generation || try_client_lock -x claim_mount_generation; do sleep "${RECONCILE_INTERVAL_SECONDS}"; done
   trap 'trap "" TERM INT; echo "$(date -u) Checking for idle Lustre modules on termination."; teardown_lnet; exit 0' TERM INT
-  if [[ -d /sys/module/lustre ]]; then check_loaded_module_version; fi
   set +o xtrace
+  if [[ "${have_kernel_package}" == false ]]; then
+    check_loaded_module_version
+    if [[ -e "${client_dir}/activation-incomplete" ]] && target_loaded; then
+      # Verification may have been interrupted after the kernel work was complete.
+      if try_client_lock -s verify_activation; then phase=running; fi
+    fi
+  fi
   while true; do
-    if [[ "${phase}" == startup || -e "${client_dir}/activation-incomplete" ||
-          "$(loaded_lustre_version)" != "$(wanted_module_version)" ]]; then
+    if [[ "${have_kernel_package}" == false ]] && ! target_loaded; then
+      fetch_kernel_package
+      have_kernel_package=true
+    fi
+    if [[ "${phase}" == startup || -e "${client_dir}/activation-incomplete" ]] || ! target_loaded; then
       if try_client_lock -x activate_client "${phase}"; then
         phase=running
       else
@@ -686,13 +740,7 @@ function run_loader() {
         if [[ "${rc}" != 75 ]]; then echo "$(date -u) Lustre activation failed (${rc}); will retry."; fi
       fi
     fi
-    if try_client_lock -s reconcile_running_client; then :; else
-      rc=$?
-      if [[ "${rc}" != 75 ]]; then echo "$(date -u) LNet reconciliation did not complete this cycle; will retry."; fi
-    fi
-    # wait is interrupted by TERM; a foreground sleep would delay teardown.
-    sleep "${RECONCILE_INTERVAL_SECONDS}" &
-    wait $! || true
+    reconcile_and_wait
   done
 }
 

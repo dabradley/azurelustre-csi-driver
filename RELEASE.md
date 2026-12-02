@@ -76,9 +76,11 @@ the supported modules that can remain loaded across skipped releases, not
 just the previous release's target. This applies even when the release does
 not change the packaged module. Exercise any changed driver operation with
 the old module still loaded. Verify ongoing I/O and a new mount and unmount
-while the old client is busy. If the target module changed, also verify
-activation and a fresh mount after the node becomes idle. Validate reverse
-skew if promising an in-place rollback. If compatibility is unknown, do not
+while the old client is busy. Withhold the replacement kernel package but not
+the userspace tools: a compatible node pod must restart and serve a fresh
+mount. Restore the package and verify activation and fresh I/O after the node
+becomes idle. Validate reverse skew if promising an in-place rollback. If
+compatibility is unknown, do not
 promote as compatible.
 For a major migration, verify that an auto-updating instance on the old major
 stays there until the operator explicitly selects the new major. Test that

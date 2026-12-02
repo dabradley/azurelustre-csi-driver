@@ -256,11 +256,11 @@ Before mounting Azure Lustre filesystems, it is important to verify that the CSI
 
 ### Node pod container architecture
 
-Each `csi-azurelustre-node` pod runs four containers. Kernel-module loading and
-LNet setup are split into a dedicated startup sidecar so the CSI driver socket
-opens quickly: the `node-driver-registrar` no longer waits behind the full
-client install, only behind the driver's much smaller userspace utils install,
-with an HTTP startup probe holding off liveness checks for up to about a minute.
+Each `csi-azurelustre-node` pod runs four containers. On a cold node, the
+loader needs the kernel package before kubelet can start the driver and
+registrar. With a healthy compatible client already loaded, the loader and
+driver need their userspace utilities, but the replacement kernel package
+does not hold up registration or new mounts.
 The registrar still exits if its initial CSI connection times out after 30 seconds;
 Kubernetes then restarts it with backoff.
 
@@ -384,7 +384,7 @@ Because the node plugin is split into a `lustre-loader` startup sidecar and an `
 
 | `AZURELUSTRE_CSI_ROLE` | Container | The custom script must |
 | --- | --- | --- |
-| `loader` | `lustre-loader` sidecar | Install the full client, then claim the mount-state generation under the node lock before changing the stack or arming teardown. Preserve the built-in idle checks, activation marker and verification. The stock startup probe requires the generation from the matching image. Do not write a stamp to bypass the check. This role must **not** exec the CSI driver binary. |
+| `loader` | `lustre-loader` sidecar | Claim the mount-state generation under the node lock before changing the stack or arming teardown. Let a healthy compatible resident client serve mounts while fetching the kernel package. Preserve the built-in idle checks, activation marker and verification. The stock startup probe requires the generation from the matching image. Do not write a stamp to bypass the check. This role must **not** exec the CSI driver binary. |
 | `driver` | `azurelustre` | Install only the userspace Lustre utils, then `exec "$@"` to launch the CSI driver binary passed by `start.sh`. |
 | `controller` | controller deployment | Just `exec "$@"` — no kernel-module work. (The controller does not mount the ConfigMap, so an override never reaches it; the built-in entrypoint handles this role.) |
 
