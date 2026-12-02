@@ -363,6 +363,10 @@ keep retrying, check the loader logs for a package, module load or LNet error
 and restore a working target build if needed. The loader does not fetch an old
 package. Do not remove the marker by hand.
 
+If a workload has stopped but its old publish target is still mounted and
+no compatible node driver is available to clean it up, see
+[Recover a stranded mount on one node](./upgrade-csi-driver.md#recover-a-stranded-mount-on-one-node).
+
 ### Watch probe events in real time
 
 ```sh

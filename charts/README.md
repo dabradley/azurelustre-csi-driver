@@ -41,6 +41,12 @@ The chart uses the unreleased `latest` image by default.
 
 ## Upgrade
 
+Use an in-place upgrade only between compatible releases. **0.x to 1.x requires
+a clean driver reinstall**; see the [operator upgrade guide](../docs/upgrade-csi-driver.md).
+If a node is already stranded after a migration, use the
+[single-node recovery runbook](../docs/upgrade-csi-driver.md#recover-a-stranded-mount-on-one-node)
+rather than rolling back healthy nodes.
+
 An in-place upgrade preserves existing PVCs and PVs and does not run the
 pre-delete hook. Do not remove volume objects merely to upgrade the driver.
 For manifest installations, follow the [upgrade-in-place
@@ -55,25 +61,6 @@ matching arguments remain valid, but conflicting arguments fail rendering.
 See [Driver Identity](../docs/driver-parameters.md#driver-identity). Changing
 the name is not a volume-preserving migration.
 
-> [!IMPORTANT]
-> The idle-client upgrade behavior is for releases **after v0.7.0** where both
-> the installed and target drivers implement it. Do not rely on it when leaving
-> an older release. Follow the adopting release's migration instructions; it may
-> require a fresh driver install. Do not bypass the uninstall guard or delete a
-> data-bearing volume just to change driver versions.
-
-Between compatible participating releases, the node pods roll normally. A busy
-node keeps its loaded client for existing and new mounts. If a different client
-is requested, the loader waits for the last mount **and local Lustre cleanup**
-before switching. A permanently mounted node can stay on the old build indefinitely.
-For an urgent fix, arrange workload relocation or shutdown on that node and verify
-the [loaded client versions](../docs/csi-debug.md#check-loaded-client-versions).
-If the new driver requires functionality missing from a module that might
-still be loaded, the driver and module must be upgraded together. This and
-other incompatible changes ship as a new **chart/extension major**. Follow
-that release's migration instructions before returning nodes to service;
-a completed chart rollout does not prove that the required module is running.
-
     CHART_VERSION=0.7.0
     helm upgrade azurelustre --wait \
       oci://mcr.microsoft.com/microsoft.azuremanagedlustre/azurelustre-csi-driver \
@@ -84,11 +71,7 @@ Or from local chart:
 
     helm upgrade azurelustre ./charts/latest/azurelustre-csi-driver --namespace kube-system
 
-A completed rollout means the pods changed, not necessarily the kernel modules.
-The loader retries on its normal interval; restarting it is not required.
-Rollback follows the same rule: reverting the release does not immediately
-downgrade a busy node. Only roll back in place if its userspace supports the
-running module.
+After the rollout, [check which client is loaded on each node](../docs/csi-debug.md#check-loaded-client-versions).
 
 ### AKS extension update modes
 

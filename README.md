@@ -46,6 +46,7 @@ mapping.
 ## Set up CSI driver on AKS cluster (only for AKS users)
 
 - [Install CSI driver in AKS cluster](./docs/install-csi-driver.md)
+- [Upgrade the driver or recover a stranded mount](./docs/upgrade-csi-driver.md)
 - [Deploy workload with Static Provisioning](./docs/static-provisioning.md)
 - [Deploy workload with Dynamic Provisioning](./docs/dynamic-provisioning.md)
 

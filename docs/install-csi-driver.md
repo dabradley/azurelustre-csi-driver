@@ -28,9 +28,9 @@ To upgrade:
 > Upgrades from v0.7.0 or earlier do not have idle-client replacement; follow
 > the release's migration instructions. For compatible releases that both
 > support it, workloads may stay mounted and the loader updates each client
-> when idle. See [Upgrade](../charts/README.md#upgrade), including how to
-> verify that an urgent fix is actually loaded. This behavior applies to the
-> matching extension chart and images as well. If installed as an AKS
+> when idle. See the [upgrade and recovery guide](./upgrade-csi-driver.md),
+> including how to verify that an urgent fix is actually loaded. This behavior
+> applies to the matching extension chart and images as well. If installed as an AKS
 > extension, see [extension update modes and major-version migration](../charts/README.md#aks-extension-update-modes).
 
 ```shell
@@ -139,7 +139,7 @@ For the full list of configurable values, version history, and advanced Helm usa
 
 - Upgrade in place:
 
-    Follow the same [compatibility and first-install boundary](../charts/README.md#upgrade)
+    Follow the same [compatibility and migration guidance](./upgrade-csi-driver.md#what-happens-to-mounts)
     as Helm. With matching manifests and images, the loader replaces an idle
     client without unmounting workloads or requiring a node restart.
 
