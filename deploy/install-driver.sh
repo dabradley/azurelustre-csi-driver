@@ -23,15 +23,19 @@ CONFIGMAP_NAME="csi-azurelustre-entrypoint"
 # apply time and the namespace is created if it does not already exist.
 NAMESPACE="${NAMESPACE:-kube-system}"
 
-# Apply a manifest, rewriting its `namespace: kube-system` references to the
-# configured NAMESPACE. Handles both local file paths and remote URLs.
-function apply_manifest {
+function read_manifest {
   local src="$1"
   if [[ "${src}" == http* ]]; then
     curl -fsSL "${src}"
   else
     cat "${src}"
-  fi | sed "s/namespace: kube-system/namespace: ${NAMESPACE}/g" | kubectl apply -f -
+  fi
+}
+
+# Apply a manifest, rewriting its `namespace: kube-system` references to the
+# configured NAMESPACE. Handles both local file paths and remote URLs.
+function apply_manifest {
+  read_manifest "$1" | sed "s/namespace: kube-system/namespace: ${NAMESPACE}/g" | kubectl apply -f -
 }
 
 function usage {
@@ -139,6 +143,32 @@ if [[ -n "${existing_driver}" && -z "${existing_ns}" ]]; then
   exit 1
 fi
 
+# Check the selected payload, not the installer checkout or the name of a
+# branch/URL. Reuse these exact bytes when applying the cluster-scoped object.
+driver_manifest=$(read_manifest "${repo}/csi-azurelustre-driver.yaml")
+version_label='jsonpath={.metadata.labels.app\.kubernetes\.io/version}'
+target_version=$(kubectl create --dry-run=client --validate=false -f - -o "${version_label}" <<<"${driver_manifest}")
+released_after_v0='^v?[1-9][0-9]*\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$'
+if [[ "${target_version}" =~ ${released_after_v0} ]]; then
+  # Early manifest releases did not label these objects. Never delete them
+  # below on the assumption that an incomplete legacy install is a fresh one.
+  legacy=""
+  if [[ -z "${existing_ns}" ]]; then
+    legacy=$(kubectl get deployment.apps/csi-azurelustre-controller daemonset.apps/csi-azurelustre-node \
+      -n "${NAMESPACE}" --ignore-not-found -o name)
+  fi
+  if [[ -n "${existing_ns}${legacy}" ]]; then
+    installed_version=""
+    if [[ -n "${existing_driver}" ]]; then
+      installed_version=$(kubectl get csidriver azurelustre.csi.azure.com -o "${version_label}")
+    fi
+    if [[ ! "${installed_version}" =~ ${released_after_v0} ]]; then
+      echo "Cannot upgrade Azure Lustre CSI from ${installed_version:-an unknown or legacy version} to ${target_version} in place. Keep the old driver running, finish unmounting and follow the clean driver migration in docs/upgrade-csi-driver.md." >&2
+      exit 1
+    fi
+  fi
+fi
+
 # Ensure the target namespace exists (kube-system always does; a custom
 # namespace may not). Idempotent via server-side apply of a dry-run manifest.
 if [[ "${NAMESPACE}" != "kube-system" ]]; then
@@ -183,7 +213,7 @@ kubectl delete clusterrolebinding csi-azurelustre-node-secret-binding --ignore-n
 
 apply_manifest "${repo}/rbac-csi-azurelustre-controller.yaml"
 apply_manifest "${repo}/rbac-csi-azurelustre-node.yaml"
-apply_manifest "${repo}/csi-azurelustre-driver.yaml"
+kubectl apply -f - <<<"${driver_manifest}"
 apply_manifest "${repo}/csi-azurelustre-controller.yaml"
 apply_manifest "${repo}/pdb-csi-azurelustre-controller.yaml"
 apply_manifest "${repo}/csi-azurelustre-node-jammy.yaml"

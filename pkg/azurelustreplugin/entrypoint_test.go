@@ -34,7 +34,7 @@ func loaderFixture(t *testing.T) func(string) {
 	for _, sub := range []string{"bin", "state", "sys/lustre", "sys/lnet", "sys/obdclass"} {
 		require.NoError(t, os.MkdirAll(filepath.Join(root, sub), 0o700))
 	}
-	for _, name := range []string{"flock", "timeout", "cat", "rm", "rmdir", "mkdir", "date", "sleep", "stat", "touch"} {
+	for _, name := range []string{"flock", "timeout", "cat", "rm", "rmdir", "mkdir", "mv", "date", "sleep", "stat", "touch"} {
 		p, err := exec.LookPath(name)
 		require.NoError(t, err)
 		require.NoError(t, os.Symlink(p, filepath.Join(bin, name)))
@@ -106,6 +106,60 @@ touch -t 202601010000.03 "$client_dir/activation-incomplete"
 expect_not_live "no switch owns the lock"
 mkdir "$module_dir/lnet"
 check_loader_liveness
+`)
+}
+
+func TestLoaderStartupRefusesForeignBusyMountsEvenWithTheTargetModule(t *testing.T) {
+	run := loaderFixture(t)
+	run(`
+wanted_module_version >"$module_dir/lustre/version"
+echo 1 >"$module_dir/lustre/refcnt"
+RECONCILE_INTERVAL_SECONDS=30
+mountpoint() { [[ "$1" == -q && "$2" == "$client_dir" ]]; }
+install_lustre_client() { [[ "$1" == full ]]; }
+for previous in unrecorded 2; do
+  if [[ "$previous" == 2 ]]; then echo 2 >"$client_dir/mount-state-generation"; fi
+  # Stop at the first startup retry. Any activation or LNet repair before it is a failure.
+  reconcile_lnet() { echo repair >>"$ROOT/actions"; }
+  rc=0; ( sleep() { exit 76; }; run_loader ) || rc=$?
+  [[ "$rc" == 76 && "$(recorded_mount_generation)" == "$previous" ]]
+  [[ ! -e "$client_dir/activation-incomplete" && ! -s "$ROOT/actions" ]]
+  if check_mount_generation; then echo 'foreign generation admitted at startup' >&2; exit 1; fi
+done
+# The previous driver finishes unpublishing. A zero refcount alone is not enough.
+echo 0 >"$module_dir/lustre/refcnt"
+echo '1 UP osc still-disconnecting' >"$ROOT/devices"
+if try_client_lock -x claim_mount_generation; then exit 1; fi
+[[ "$(recorded_mount_generation)" == 2 ]]
+rm -- "$ROOT/devices"
+if try_client_lock -x claim_mount_generation; then exit 1; fi
+[[ "$(recorded_mount_generation)" == 2 && ! -s "$ROOT/actions" ]]
+: >"$ROOT/devices"
+try_client_lock -x claim_mount_generation
+check_mount_generation
+[[ -e "$client_dir/activation-incomplete" ]]
+try_client_lock -x activate_client startup
+[[ ! -e "$client_dir/activation-incomplete" && "$(cat "$ROOT/actions")" == $'load\nhealth' ]]
+`)
+}
+
+func TestLoaderGenerationSurvivesRestartAndPermitsCompatibleBusyClient(t *testing.T) {
+	run := loaderFixture(t)
+	run(`
+rm -r -- "$module_dir/lustre" "$module_dir/lnet" "$module_dir/obdclass"
+try_client_lock -x claim_mount_generation
+try_client_lock -x activate_client startup
+check_mount_generation
+[[ ! -e "$client_dir/activation-incomplete" ]]
+`)
+	run(`
+echo 1 >"$module_dir/lustre/refcnt"
+CLIENT_SHA_SUFFIX=29-gnewer
+try_client_lock -x claim_mount_generation
+check_mount_generation
+rc=0; try_client_lock -x activate_client startup || rc=$?
+[[ "$rc" == 75 && ! -e "$client_dir/activation-incomplete" ]]
+[[ "$(loaded_lustre_version)" == 2.17.0_28_gnew && "$(cat "$ROOT/actions")" == $'load\nhealth' ]]
 `)
 }
 

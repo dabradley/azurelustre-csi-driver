@@ -329,17 +329,17 @@ verify that the kernel client is ready for new mounts or matches the target.
 ns=kube-system
 printf 'NODE\tLOADED\tTARGET\tSTATUS\n'
 kubectl get pods -n "$ns" -l app=csi-azurelustre-node \
-  -o custom-columns=NODE:.spec.nodeName,POD:.metadata.name --no-headers |
-while read -r node pod; do
+  -o 'custom-columns=NODE:.spec.nodeName,POD:.metadata.name,READY:.status.conditions[?(@.type=="Ready")].status' --no-headers |
+while read -r node pod ready; do
   printf '%s\t' "$node"
   kubectl exec -n "$ns" "$pod" -c lustre-loader -- bash -c '
     target="${LUSTRE_VERSION}_${CLIENT_SHA_SUFFIX//-/_}"
     loaded=$(cat /sys/module/lustre/version 2>/dev/null) || loaded=unknown
     status=pending
-    if [[ "$loaded" == unknown || -e /run/azurelustre-csi/activation-incomplete ]]; then status=unknown
+    if [[ "$1" != True || "$loaded" == unknown || -e /run/azurelustre-csi/activation-incomplete ]]; then status=unknown
     elif [[ "$loaded" == "$target" ]]; then status=current; fi
     printf "%s\t%s\t%s\n" "$loaded" "$target" "$status"
-  ' || printf 'unknown\tunknown\tunknown\n'
+  ' -- "$ready" || printf 'unknown\tunknown\tunknown\n'
 done
 ```
 
@@ -348,6 +348,14 @@ upgrade, `pending` means the loaded build differs from the target. Existing
 pods keep doing I/O, and new pods can mount and unmount using the loaded client.
 A node with a permanent mount can stay `pending` indefinitely; the new build
 and its fixes are not active there.
+
+**Blocked startup is different from a pending update.** If `lustre-loader`
+logs `Lustre node startup blocked`, the incoming driver cannot claim the
+mount state left on this node. Its CSI socket is not started. The table above
+reports `unknown` for a node pod that is not Ready, even if the builds match. Read the
+recorded and required generations in the loader logs, and follow the
+[upgrade or recovery procedure](./upgrade-csi-driver.md). Do not remove or
+edit `mount-state-generation`.
 
 **Switch in progress: a pod requesting a mount may have to wait.** The loader
 starts replacing a running client only after the last mount and local Lustre

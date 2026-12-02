@@ -12,6 +12,15 @@ Create chart name and version as used by the chart label.
 {{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{/* The chart major, not appVersion or an overridden image tag, controls extension upgrades. */}}
+{{- define "azurelustre.checkPostV0Upgrade" -}}
+{{- $oldChart := dig "metadata" "labels" "helm.sh/chart" "" .installed -}}
+{{- $version := trimPrefix (printf "%s-" .chart.Name) $oldChart -}}
+{{- if not (and (ne $oldChart $version) (regexMatch "^[1-9][0-9]*\\.[0-9]+\\.[0-9]+([-_+][0-9A-Za-z._+-]+)?$" $version)) -}}
+{{- fail (printf "Cannot upgrade Azure Lustre CSI from %s to chart %s in place. Keep the old driver running, finish unmounting and follow the clean driver migration in docs/upgrade-csi-driver.md." ($oldChart | default "an unknown or legacy installation") .chart.Version) -}}
+{{- end -}}
+{{- end -}}
+
 {{/*
 Common selectors.
 */}}

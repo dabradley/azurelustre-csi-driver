@@ -126,8 +126,8 @@ The pre-delete guard is enabled by default. It blocks uninstall while any PV's
 including static and retained volumes. It cannot detect a `CreateVolume`
 operation before its PV exists. It fails closed if the check cannot run.
 
-Uninstall leaves the node's client lock file and any unfinished-upgrade marker
-in place. They contain no volume data. With the default host path
+Uninstall leaves the node's client lock, mount-state generation and any
+unfinished-upgrade marker in place. They contain no volume data. With the default host path
 (`/run/azurelustre-csi`), the next node reboot clears them; no cleanup hook is needed.
 
 These Bash examples require `kubectl` and Helm 3.7+. Confirm the context and use

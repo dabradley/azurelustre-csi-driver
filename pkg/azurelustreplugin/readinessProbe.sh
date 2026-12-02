@@ -31,6 +31,9 @@ if [[ "${1:-}" != --locked ]]; then
     client_dir=/run/azurelustre-csi
     exec 9>>"${client_dir}/lustre-client.lock"
     flock -sn 9 || { echo "Loader is changing the Lustre stack"; exit 1; }
+    # A healthy resident module alone must not release the native sidecar's
+    # startup gate while the incoming loader is still waiting for ownership.
+    /app/entrypoint.sh --check-mount-generation
     [[ ! -e "${client_dir}/activation-incomplete" ]] || { echo "Lustre client activation is incomplete"; exit 1; }
 fi
 

@@ -272,9 +272,9 @@ Kubernetes then restarts it with backoff.
 | `node-driver-registrar` | sidecar | Registers the driver socket with the kubelet. | `startupProbe` + `livenessProbe`: `/healthz` HTTP on port 29764 (registration socket responds; not confirmation of completed kubelet registration). |
 
 Only `lustre-loader` and `azurelustre` mount the node's client state directory
-at `/run/azurelustre-csi`. Their lock and unfinished-upgrade marker survive
-pod replacement on the same node. By default, the next node reboot clears
-both files along with the kernel state they describe. Neither file belongs beside the
+at `/run/azurelustre-csi`. Their lock, mount-state generation and unfinished-upgrade
+marker survive pod replacement on the same node. By default, the next node
+reboot clears them along with the kernel state they describe. They do not belong beside the
 [CSI socket](https://github.com/container-storage-interface/spec/blob/v1.12.0/spec.md#filesystem).
 
 The pod's overall `Ready` condition is the AND of every container's readiness,
@@ -384,7 +384,7 @@ Because the node plugin is split into a `lustre-loader` startup sidecar and an `
 
 | `AZURELUSTRE_CSI_ROLE` | Container | The custom script must |
 | --- | --- | --- |
-| `loader` | `lustre-loader` sidecar | Install the full client, load the kernel modules and configure LNet. To support idle client upgrades, preserve the built-in loader's shared lock, idle checks and recovery marker; replacing the entrypoint replaces these protections. This role must **not** exec the CSI driver binary. |
+| `loader` | `lustre-loader` sidecar | Install the full client, then claim the mount-state generation under the node lock before changing the stack or arming teardown. Preserve the built-in idle checks, activation marker and verification. The stock startup probe requires the generation from the matching image. Do not write a stamp to bypass the check. This role must **not** exec the CSI driver binary. |
 | `driver` | `azurelustre` | Install only the userspace Lustre utils, then `exec "$@"` to launch the CSI driver binary passed by `start.sh`. |
 | `controller` | controller deployment | Just `exec "$@"` — no kernel-module work. (The controller does not mount the ConfigMap, so an override never reaches it; the built-in entrypoint handles this role.) |
 

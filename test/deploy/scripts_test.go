@@ -28,16 +28,19 @@ import (
 
 func TestNamespaceGuards(t *testing.T) {
 	tests := []struct {
-		name         string
-		driver       string
-		nameNS       string
-		partOfNS     string
-		legacyNS     string
-		discoveryErr string
-		force        string
-		defaultNS    bool
-		installErr   string
-		uninstallErr string
+		name             string
+		driver           string
+		nameNS           string
+		partOfNS         string
+		legacyNS         string
+		discoveryErr     string
+		force            string
+		defaultNS        bool
+		installErr       string
+		uninstallErr     string
+		targetVersion    string
+		installedVersion string
+		unlabeledLegacy  bool
 	}{
 		{name: "fresh cluster"},
 		{name: "default namespace upgrade", driver: "present", nameNS: "kube-system", defaultNS: true},
@@ -56,6 +59,13 @@ func TestNamespaceGuards(t *testing.T) {
 		{name: "legacy discovery failure", discoveryErr: "legacy", installErr: "discovery failed", uninstallErr: "discovery failed"},
 		{name: "explicit force cleanup", nameNS: "other", force: "1", installErr: "already installed"},
 		{name: "force does not hide discovery errors", discoveryErr: "name", force: "1", installErr: "discovery failed", uninstallErr: "discovery failed"},
+		{name: "clean install of first major", targetVersion: "v1.0.0"},
+		{name: "patch within first major", driver: "present", nameNS: "kube-system", defaultNS: true, installedVersion: "v1.0.0", targetVersion: "v1.0.1"},
+		{name: "pre-v1 update", driver: "present", nameNS: "kube-system", defaultNS: true, installedVersion: "v0.6.0", targetVersion: "v0.7.0"},
+		{name: "major update from pre-v1", driver: "present", nameNS: "kube-system", defaultNS: true, installedVersion: "v0.7.0", targetVersion: "v1.0.0-rc.1", installErr: "clean driver migration"},
+		{name: "unlabeled legacy CSIDriver", driver: "present", legacyNS: "kube-system", defaultNS: true, targetVersion: "v1.0.0", installErr: "unknown or legacy version"},
+		{name: "node only legacy install cannot be identified", legacyNS: "kube-system", defaultNS: true, targetVersion: "v1.0.0", installErr: "unknown or legacy version"},
+		{name: "unlabeled legacy daemonset with no CSIDriver or pods", unlabeledLegacy: true, defaultNS: true, targetVersion: "v1.0.0", installErr: "unknown or legacy version"},
 	}
 
 	root, err := filepath.Abs("../..")
@@ -81,6 +91,13 @@ func TestNamespaceGuards(t *testing.T) {
 					t.Setenv("TEST_LEGACY_NS", tt.legacyNS)
 					t.Setenv("TEST_DISCOVERY_ERROR", tt.discoveryErr)
 					t.Setenv("TEST_MUTATIONS", log)
+					t.Setenv("TEST_INSTALLED_VERSION", tt.installedVersion)
+					t.Setenv("TEST_TARGET_VERSION", tt.targetVersion)
+					if tt.unlabeledLegacy {
+						t.Setenv("TEST_UNLABELED_LEGACY", "daemonset.apps/csi-azurelustre-node")
+					} else {
+						t.Setenv("TEST_UNLABELED_LEGACY", "")
+					}
 
 					args := []string{filepath.Join(root, "deploy", script+"-driver.sh")}
 					if script == "install" {
@@ -127,8 +144,22 @@ const (
 	fakeKubectl = `#!/usr/bin/env bash
 set -euo pipefail
 
+if [[ "$1 $2" == "create --dry-run=client" ]]; then
+  input=$(cat)
+  [[ "$input" == *"kind: CSIDriver"* && "$*" == *"app\\.kubernetes\\.io/version"* ]]
+  printf '%s' "${TEST_TARGET_VERSION:-latest}"
+  exit 0
+fi
 if [[ "$1" == get ]]; then
   case "$2" in
+    deployment.apps/csi-azurelustre-controller)
+      [[ "$3" == daemonset.apps/csi-azurelustre-node && "$4" == -n && "$6" == --ignore-not-found ]]
+      printf '%s' "${TEST_UNLABELED_LEGACY}"
+      ;;
+    csidriver)
+      [[ "$3" == azurelustre.csi.azure.com && "$*" == *"app\\.kubernetes\\.io/version"* ]]
+      printf '%s' "${TEST_INSTALLED_VERSION}"
+      ;;
     csidrivers.storage.k8s.io)
       [[ "$3" == azurelustre.csi.azure.com && "$4" == --ignore-not-found ]]
       if [[ "${TEST_DISCOVERY_ERROR}" == driver ]]; then

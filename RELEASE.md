@@ -62,6 +62,15 @@ does not protect users from an automatic extension update.
   Document how to migrate and verify the required module is loaded before
   resuming affected workloads. Preserve data and the uninstall safeguards.
 
+If the new node driver cannot safely use **or unpublish** mounts created by the
+old driver, bump `mount_state_generation` in the
+[loader](pkg/azurelustreplugin/entrypoint.sh) in the same change. Also bump it
+if a newly required module capability makes the resident stack incompatible.
+Do not bump it for compatible fixes or ordinary client rebuilds. Test a busy
+node with the same module build and the previous generation: the new driver
+must not register, change the mount or run its teardown handler. Verify that
+the original driver can finish cleanup, then that the new driver starts.
+
 For minor and patch releases, qualify driver and userspace changes against
 the supported modules that can remain loaded across skipped releases, not
 just the previous release's target. This applies even when the release does

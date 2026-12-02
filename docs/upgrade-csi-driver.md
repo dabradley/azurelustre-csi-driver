@@ -20,12 +20,22 @@ For an urgent fix, relocate or stop consumers on the affected node and
 [check the loaded build](./csi-debug.md#check-loaded-client-versions).
 A completed rollout is not proof the fix is active.
 
-**Incompatible releases:** The chart/extension major is an opt-in boundary,
-not a node-level compatibility test. There is no general check in the installer,
-chart or node driver that rejects an incompatible driver/module pair or an old
-mount layout. The `activation-incomplete` marker blocks fresh mounts during an
-unfinished switch; it does not classify versions. Do not rely on an error to
-stop an unsupported upgrade.
+**Incompatible mount state:** At startup the loader checks
+`/run/azurelustre-csi/mount-state-generation`. This number identifies which
+driver can use **and clean up** the live mounts; it is not the Lustre build or
+chart version. A matching generation allows a busy node to start normally.
+If the generation is missing or different, the loader must first confirm the
+client is idle. Otherwise the new node driver and registrar do not start,
+even if the loaded kernel module is exactly the requested build. Existing I/O
+is left alone. Check the `lustre-loader` log for `Lustre node startup blocked`.
+Leave the stamp intact and use the original node driver to finish unmounting.
+This also applies the first time a node moves from an unstamped release.
+
+On an idle node the loader records the new generation under the client lock
+and verifies the requested module and LNet before allowing mounts. The stamp
+survives pod replacement but, with the default host path, not node reboot.
+`activation-incomplete` has a separate purpose: it protects fresh mounts
+during a switch after the node driver has started.
 
 An in-place **0.x to 1.x** upgrade is not supported. Stop new provisioning and
 workloads, and let the **old** driver finish unpublishing before a clean driver
@@ -35,10 +45,21 @@ the relevant PVs **before** deleting any claims. [Reattach retained filesystems]
 after reinstall. Do not bypass the uninstall guard. It protects volume
 objects; it does not inspect node mounts.
 
+For a published 1.x or later destination, the manifest installer checks
+the target manifest and existing driver version before modifying resources.
+Helm checks the installed `CSIDriver` chart label during live rendering,
+including on the extension's chart path. An existing 0.x or unidentifiable
+installation is refused. Unreleased `latest` manifests and the `0.0.0`
+development chart are not published 1.x targets. Offline rendering, direct
+manifest application and `helm rollback` do not provide this release check.
+Only node images that implement the startup guard can enforce it.
+
 **Rollback:** Reverting the release does not immediately downgrade a busy
 node's kernel module. Roll back in place only if the previous driver and its
 userspace can serve **and clean up** the state already on the nodes. If just
-one worker has a stranded mount, leave the healthy workers alone.
+one worker has a stranded mount, leave the healthy workers alone. A legacy
+driver neither checks nor updates the generation. Do not let it create new
+mounts during recovery and then rely on an earlier stamp to identify them.
 
 ## Recover a stranded mount on one node
 

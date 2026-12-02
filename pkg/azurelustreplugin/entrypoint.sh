@@ -149,6 +149,8 @@ function reconcile_lnet() {
 client_dir=/run/azurelustre-csi
 module_dir=/sys/module
 client_probe=/app/readinessProbe.sh
+# Bump only when this driver can no longer use or unpublish the old mounts.
+readonly mount_state_generation=1
 
 # Close the file description when the operation (including its child processes)
 # finishes. Never unlink the shared lock file, even after a successful unload.
@@ -206,6 +208,39 @@ function client_idle() {
     [[ -z "${devices//[[:space:]]/}" ]] || return 1
   fi
   return 0
+}
+
+function recorded_mount_generation() {
+  local stamp="${client_dir}/mount-state-generation"
+  if [[ -L "${stamp}" || ( -e "${stamp}" && ! -f "${stamp}" ) ]]; then
+    echo "Invalid Lustre mount-state generation file: ${stamp}" >&2
+    return 1
+  fi
+  if [[ -f "${stamp}" ]]; then cat -- "${stamp}"; else echo unrecorded; fi
+}
+
+# Called under the exclusive lock, before activation or the teardown trap.
+function claim_mount_generation() {
+  local recorded stamp="${client_dir}/mount-state-generation"
+  recorded=$(recorded_mount_generation) || return 1
+  [[ "${recorded}" != "${mount_state_generation}" ]] || return 0
+  if [[ ! -r "${module_dir}" || ! -x "${module_dir}" ]] || ! client_idle; then
+    echo "Lustre node startup blocked: mount-state generation ${recorded}, driver requires ${mount_state_generation}; cannot confirm the client is idle. Use the original node driver to finish unmounting on this node. Do not remove the generation file." >&2
+    return 1
+  fi
+  # A healthy but incompatible idle module must not pass the startup probe
+  # between claiming the node and verifying the target build.
+  : >"${client_dir}/activation-incomplete" || return 1
+  printf '%s\n' "${mount_state_generation}" >"${stamp}.tmp" && mv -fT -- "${stamp}.tmp" "${stamp}"
+}
+
+function check_mount_generation() {
+  local recorded
+  recorded=$(recorded_mount_generation) || return 1
+  if [[ "${recorded}" != "${mount_state_generation}" ]]; then
+    echo "Waiting for Lustre mount-state generation ${mount_state_generation} (recorded: ${recorded}); see lustre-loader logs."
+    return 1
+  fi
 }
 
 function target_prepared() {
@@ -637,6 +672,7 @@ function run_loader() {
   # Never coordinate against a private container file with the same name.
   mountpoint -q "${client_dir}" || { echo "Missing node client state volume at ${client_dir}."; return 1; }
   install_lustre_client "full"
+  until try_client_lock -x claim_mount_generation; do sleep "${RECONCILE_INTERVAL_SECONDS}"; done
   trap 'trap "" TERM INT; echo "$(date -u) Checking for idle Lustre modules on termination."; teardown_lnet; exit 0' TERM INT
   if [[ -d /sys/module/lustre ]]; then check_loaded_module_version; fi
   set +o xtrace
@@ -674,11 +710,17 @@ function run_controller() {
 }
 
 function main() {
-  set -o xtrace
   set -o errexit
   set -o pipefail
   set -o nounset
 
+  if [[ "${1:-}" == --check-mount-generation ]]; then
+    # The kubelet probe already holds the shared lock.
+    check_mount_generation
+    return
+  fi
+
+  set -o xtrace
   if [[ "${1:-}" == --loader-live ]]; then
     check_loader_liveness
     return

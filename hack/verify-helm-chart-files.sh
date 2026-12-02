@@ -655,6 +655,33 @@ check_helm_lint() {
   return 0
 }
 
+check_major_migration() {
+  local chart="${DIFF_TEMP_DIR}/migration-chart" output installed
+  cp -R "./charts/$1/azurelustre-csi-driver" "${chart}" || return 1
+  # The release pipeline sets the chart version independently of appVersion.
+  yq -i '.version = "1.0.0-rc.1" | .appVersion = "v0.7.0"' "${chart}/Chart.yaml" || return 1
+  local render=(helm template migration "${chart}" --kube-version "${KUBE_VERSION}")
+  "${render[@]}" >/dev/null || return 1
+  if output=$("${render[@]}" --is-upgrade 2>&1) || [[ "${output}" != *"clean driver migration"* ]]; then
+    echo "Expected an upgrade with no identifiable installed chart to be refused: ${output}" >&2
+    return 1
+  fi
+  # Exercise the decision on the exact metadata shape returned by Helm lookup,
+  # without connecting the verifier to a cluster.
+  cat >"${chart}/templates/migration-test.yaml" <<'EOF'
+{{- $installed := dict "metadata" (dict "labels" (dict "helm.sh/chart" .Values.previousChart "app.kubernetes.io/version" "v9.0.0")) -}}
+{{- include "azurelustre.checkPostV0Upgrade" (dict "chart" .Chart "installed" $installed) -}}
+EOF
+  for installed in azurelustre-csi-driver-0.7.0 unrecognized; do
+    if output=$("${render[@]}" --set-string "previousChart=${installed}" 2>&1) || [[ "${output}" != *"clean driver migration"* ]]; then
+      echo "Expected ${installed} to be refused before rollout: ${output}" >&2
+      return 1
+    fi
+  done
+  "${render[@]}" --set-string previousChart=azurelustre-csi-driver-1.0.0-alpha.1 >/dev/null || return 1
+  echo "Chart major migration guard passed"
+}
+
 check_deploy_version_labels() {
   # Verify that app.kubernetes.io/version labels in deploy yamls match DRIVER_VERSION
   echo "== Checking deploy yaml version label consistency =="
@@ -903,6 +930,11 @@ else
   if ! check_driver_identity "${version}"; then
     issues_found=true
     failures+=("Driver identity consistency check (version: ${version})")
+  fi
+
+  if ! check_major_migration "${version}"; then
+    issues_found=true
+    failures+=("Chart major migration check (version: ${version})")
   fi
 
   if ! check_conditional_blocks "${version}"; then

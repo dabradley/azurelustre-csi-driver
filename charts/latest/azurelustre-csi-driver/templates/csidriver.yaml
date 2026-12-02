@@ -1,3 +1,9 @@
+{{- if gt (semver .Chart.Version).Major 0 }}
+{{- $installed := lookup "storage.k8s.io/v1" "CSIDriver" "" .Values.csidriver.name }}
+{{- if or $installed .Release.IsUpgrade }}
+{{- include "azurelustre.checkPostV0Upgrade" (dict "chart" .Chart "installed" $installed) }}
+{{- end }}
+{{- end }}
 apiVersion: storage.k8s.io/v1
 kind: CSIDriver
 metadata:
