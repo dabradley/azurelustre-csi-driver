@@ -58,18 +58,9 @@ and [blocked-uninstall recovery](../charts/README.md#troubleshoot-a-blocked-unin
 > `azurelustre.csi.azure.com` CSIDriver and the `csi-azurelustre-*` ClusterRoles)
 > have no Helm ownership metadata, so `helm install` aborts with an
 > `invalid ownership metadata ... missing key "app.kubernetes.io/managed-by"`
-> error. Complete the [safe teardown procedure](../charts/README.md#safe-teardown-procedure),
-> then remove the existing `kubectl` install before installing with Helm.
-> Unmounting alone does not satisfy the new guard while PVs remain.
->
-> ```shell
-> ./deploy/uninstall-driver.sh
-> CHART_VERSION=0.7.0
-> helm install azurelustre --wait \
->   oci://mcr.microsoft.com/microsoft.azuremanagedlustre/azurelustre-csi-driver \
->   --namespace kube-system --create-namespace \
->   --version "${CHART_VERSION}"
-> ```
+> error. Follow the [safe teardown procedure](../charts/README.md#safe-teardown-procedure)
+> for manifest installations. Unmounting alone does not clear the guard while
+> PVs remain. Verify removal before running `helm install` above.
 
 For the full list of configurable values, version history, and advanced Helm usage, see the [Helm chart README](../charts/README.md).
 
@@ -85,16 +76,66 @@ For the full list of configurable values, version history, and advanced Helm usa
 - Option 1: Remote install
 
     ```shell
-    curl -skSL https://raw.githubusercontent.com/kubernetes-sigs/azurelustre-csi-driver/main/deploy/install-driver.sh | bash -s main
+    set -o pipefail
+    curl -fsSL https://raw.githubusercontent.com/kubernetes-sigs/azurelustre-csi-driver/main/deploy/install-driver.sh | bash
     ```
 
-- Option 2: Local install
+- Option 2: Run the installer from a repository download or clone
 
     ```shell
     git clone https://github.com/kubernetes-sigs/azurelustre-csi-driver.git
     cd azurelustre-csi-driver
     ./deploy/install-driver.sh
     ```
+
+The remote command runs the current script from `main`. The installer in this
+checkout uses its pinned release when you omit the ref or pass `main`.
+
+To install a specific release, including one you've checked out, pass its
+tag, for example `./deploy/install-driver.sh v0.7.0`. The installer and
+manifests come from the selected tag.
+
+For an untagged change, check out the branch or commit and run
+`./deploy/install-driver.sh local` from that checkout. This uses the local
+manifests, so make sure they reference images your cluster can pull.
+The installer does not accept branch names, commit hashes or URLs.
+
+> [!NOTE]
+> Manifest installation and uninstall default to `kube-system`. For releases
+> that support a different namespace, set `NAMESPACE`. Manifest installers
+> through v0.7.x support only `kube-system`; use Helm if you need a custom namespace.
+> To test a custom namespace from the current checkout:
+>
+> ```shell
+> NAMESPACE=azurelustre-system ./deploy/install-driver.sh local
+> ```
+>
+> Caveats when using a non-default namespace:
+>
+> - **Use the same `NAMESPACE` to uninstall.** For the test above, use the
+>   script from the same checkout. Uninstallers through v0.7.x ignore
+>   `NAMESPACE` and always target `kube-system`.
+> - **One install per cluster.** The CSIDriver object and ClusterRoles are
+>   cluster-global singletons, so switching namespaces is a move, not an
+>   in-place migration: uninstall the existing namespace first (`install-driver.sh`
+>   refuses if the driver is already installed in another namespace).
+>   The scripts search controller Deployments, node DaemonSets, and Pods across
+>   **all namespaces**, using either standard driver label
+>   (`app.kubernetes.io/name` or `app.kubernetes.io/part-of`) and legacy `app`
+>   labels. This also protects partial installs with no controller.
+>   Install checks the cluster-scoped `azurelustre.csi.azure.com` CSIDriver by
+>   name; if it exists without matching workloads, inspect and uninstall the
+>   leftovers before reinstalling, since its namespace cannot be determined.
+>   Discovery errors abort before any changes. Uninstall refuses to delete
+>   shared resources whenever matching workloads remain in another namespace,
+>   even if the target namespace also contains a controller. `FORCE=1` overrides
+>   that conflict check for deliberate cleanup, but not discovery errors.
+> - **Privileged/critical scheduling.** The pods use the `system-node-critical` /
+>   `system-cluster-critical` priority classes. Clusters that restrict those
+>   classes to `kube-system` (via a `ResourceQuota` scopeSelector) will reject the
+>   pods in another namespace.
+> - If you use workload identity, the federated credential subject must match the
+>   namespace — see [workload-identity.md](./workload-identity.md).
 
 - Upgrade in place:
 
@@ -112,11 +153,12 @@ For the full list of configurable values, version history, and advanced Helm usa
     Deleting the controller briefly interrupts volume provisioning until the
     new controller pods become ready.
 
-  - Uninstall:
+- Uninstall:
 
-    First follow the [safe teardown procedure](../charts/README.md#safe-teardown-procedure),
-    including data-retention decisions and completion of unmount/backend cleanup.
-    Then run the uninstall script from the matching driver checkout:
+    Follow the [safe teardown procedure](../charts/README.md#safe-teardown-procedure).
+    At the uninstall step, download and extract the source code from the
+    [latest stable driver release](https://github.com/kubernetes-sigs/azurelustre-csi-driver/releases/latest),
+    even if you installed an older version. From the extracted directory, run:
 
     ```shell
     ./deploy/uninstall-driver.sh
@@ -347,10 +389,12 @@ Because the node plugin is split into a `lustre-loader` startup sidecar and an `
 
 #### kubectl
 
-Pass `--custom-entrypoint <file>` to the install script:
+The installer reapplies the driver manifests. Pass the installed driver's
+release tag so that changing the entrypoint doesn't change the driver version.
+For example, if you're running `v0.7.0`:
 
 ```shell
-./deploy/install-driver.sh --custom-entrypoint ./my-entrypoint.sh local
+./deploy/install-driver.sh --custom-entrypoint ./my-entrypoint.sh v0.7.0
 ```
 
 This creates a ConfigMap from the provided file and restarts the node DaemonSet pods to use it.
@@ -373,10 +417,11 @@ kubectl rollout restart daemonset -l app=csi-azurelustre-node -n kube-system
 
 #### Revert with kubectl
 
-Run the install script without the `--custom-entrypoint` flag:
+Run the installer without `--custom-entrypoint`, using the same installed
+release tag (`v0.7.0` in this example):
 
 ```shell
-./deploy/install-driver.sh local
+./deploy/install-driver.sh v0.7.0
 ```
 
 This deletes the ConfigMap and restarts the node pods to use the built-in entrypoint. **The custom entrypoint is not sticky** — each install must explicitly request it.
@@ -393,7 +438,8 @@ kubectl rollout restart daemonset -l app=csi-azurelustre-node -n kube-system
 ### Important Notes
 
 - The custom entrypoint replaces the **entire** built-in entrypoint, including Lustre client installation logic, and is used by **both** the `lustre-loader` sidecar and the `azurelustre` driver container. Your custom script is responsible for all per-role setup (see the role table under [How It Works](#how-it-works)) — including loading the kernel modules and bringing up LNet in the `loader` role — and, in the `driver` role, for launching the CSI driver binary.
-- A good starting point for a custom entrypoint is the built-in script at `pkg/azurelustreplugin/entrypoint.sh`, which already dispatches on `AZURELUSTRE_CSI_ROLE`. Copy and adapt it rather than writing a single-flow script, so that both the `loader` and `driver` roles are handled.
+- If you adapt `pkg/azurelustreplugin/entrypoint.sh`, copy it from the installed driver's release tag. Keep its `AZURELUSTRE_CSI_ROLE` handling for both the `loader` and `driver` roles.
+- On Ubuntu the mirror helper is part of the image at `/app/useAzureAptMirror.sh`; do not copy it into the ConfigMap. With no arguments, the helper configures APT sources only; the caller must run APT in that case.
 - The `lustre-loader` sidecar's readiness is gated by `/app/readinessProbe.sh` (an LNet health check) that the kubelet runs **directly** — it is **not** overridable by the custom entrypoint. A `loader` custom script that does not bring LNet up the way the probe expects will fail the sidecar's `startupProbe`, which keeps the `azurelustre` and `node-driver-registrar` containers from starting and the node pod from ever reaching `Ready`.
 - **Migration note:** earlier driver versions selected behavior with `AZURELUSTRE_CSI_INSTALL_LUSTRE_CLIENT` (`yes`/`no`); this has been replaced by `AZURELUSTRE_CSI_ROLE` (`loader`/`driver`/`controller`). A custom entrypoint carried over from before the sidecar split must be updated to read `AZURELUSTRE_CSI_ROLE` and implement the `loader` and `driver` roles separately.
 - **Security note:** the custom entrypoint is stored in the `csi-azurelustre-entrypoint` ConfigMap in `kube-system` and is executed by a privileged container. Treat this as a code-injection path: tightly restrict RBAC for creating or updating this ConfigMap, and only use custom entrypoints in trusted/admin scenarios.
