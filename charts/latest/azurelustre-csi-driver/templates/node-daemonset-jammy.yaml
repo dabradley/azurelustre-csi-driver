@@ -214,6 +214,8 @@ spec:
               value: unix:///csi/csi.sock
             - name: AZURELUSTRE_CSI_ROLE
               value: driver
+            - name: AZURELUSTRE_CLIENT_UPGRADE_LEASE_NAME
+              value: {{ include "azurelustre.clientUpgradeLeaseName" . | quote }}
             - name: LUSTRE_VERSION
               value: {{ .Values.node.jammy.lustreClient.version | quote }}
             - name: CLIENT_SHA_SUFFIX

@@ -263,6 +263,8 @@ spec:
               value: unix:///csi/csi.sock
             - name: AZURELUSTRE_CSI_ROLE
               value: driver
+            - name: AZURELUSTRE_CLIENT_UPGRADE_LEASE_NAME
+              value: csi-azurelustre-client-upgrade
             - name: LUSTRE_VERSION
               value: "2.15.8"
             - name: CLIENT_SHA_SUFFIX

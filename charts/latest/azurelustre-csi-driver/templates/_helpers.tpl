@@ -84,6 +84,10 @@ Full entity names.
 {{- end -}}
 {{- end -}}
 
+{{- define "azurelustre.clientUpgradeLeaseName" -}}
+{{- printf "%s-client-upgrade" (include "azurelustre.fullname" .) -}}
+{{- end -}}
+
 {{/*
 Create the pre-delete guard resource name after adding its suffix.
 */}}

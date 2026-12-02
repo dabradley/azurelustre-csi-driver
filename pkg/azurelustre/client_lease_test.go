@@ -31,14 +31,15 @@ import (
 )
 
 func TestClientLeaseKeepsUnverifiedSwitchExclusive(t *testing.T) {
+	const leaseName = "release-a-client-upgrade"
 	client := kubefake.NewSimpleClientset(&coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{
-		Name: clientUpgradeLease, Namespace: "drivers", ResourceVersion: "7",
+		Name: leaseName, Namespace: "drivers", ResourceVersion: "7",
 	}})
 	leases := client.CoordinationV1().Leases("drivers")
 	bootA, bootB, attemptA, attemptB := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	sync := func(node, boot, action, id string, current bool) bool {
 		t.Helper()
-		ok, err := updateClientLease(t.Context(), leases, node, boot, action+" "+boot+" "+id, func() bool { return current })
+		ok, err := updateClientLease(t.Context(), leases, leaseName, node, boot, action+" "+boot+" "+id, func() bool { return current })
 		require.NoError(t, err)
 		return ok
 	}
@@ -52,17 +53,18 @@ func TestClientLeaseKeepsUnverifiedSwitchExclusive(t *testing.T) {
 	require.True(t, sync("b/uid-b", bootB, "claim", attemptB, true))
 
 	newBoot := uuid.New()
-	_, err := updateClientLease(t.Context(), leases, "b/replacement-uid", newBoot, "", nil)
+	_, err := updateClientLease(t.Context(), leases, leaseName, "b/replacement-uid", newBoot, "", nil)
 	require.NoError(t, err)
 	require.False(t, sync("a/uid-a", bootA, "claim", uuid.New(), true), "a reused node name is not a reboot")
-	_, err = updateClientLease(t.Context(), leases, "b/uid-b", newBoot, "", nil)
+	_, err = updateClientLease(t.Context(), leases, leaseName, "b/uid-b", newBoot, "", nil)
 	require.NoError(t, err)
 	require.True(t, sync("a/uid-a", bootA, "claim", uuid.New(), true), "a confirmed new boot fences B")
 }
 
 func TestClientLeaseConflictDoesNotAuthorizeUnload(t *testing.T) {
+	const leaseName = "csi-azurelustre-client-upgrade"
 	client := kubefake.NewSimpleClientset(&coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{
-		Name: clientUpgradeLease, Namespace: "drivers", ResourceVersion: "17",
+		Name: leaseName, Namespace: "drivers", ResourceVersion: "17",
 	}})
 	client.PrependReactor("update", "leases", func(action ktesting.Action) (bool, runtime.Object, error) {
 		update, ok := action.(ktesting.UpdateAction)
@@ -73,8 +75,20 @@ func TestClientLeaseConflictDoesNotAuthorizeUnload(t *testing.T) {
 		return true, nil, apierrors.NewConflict(coordinationv1.Resource("leases"), lease.Name, errors.New("already claimed"))
 	})
 	boot := uuid.New()
-	ok, err := updateClientLease(t.Context(), client.CoordinationV1().Leases("drivers"), "a/uid-a", boot,
+	ok, err := updateClientLease(t.Context(), client.CoordinationV1().Leases("drivers"), leaseName, "a/uid-a", boot,
 		"claim "+boot+" "+uuid.New(), func() bool { return true })
 	require.True(t, apierrors.IsConflict(err))
 	require.False(t, ok)
+}
+
+func TestMissingReleaseLeaseDoesNotClaimLeftoverLease(t *testing.T) {
+	client := kubefake.NewSimpleClientset(&coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{
+		Name: "csi-azurelustre-client-upgrade", Namespace: "drivers",
+	}})
+	boot := uuid.New()
+	ok, err := updateClientLease(t.Context(), client.CoordinationV1().Leases("drivers"), "release-b-client-upgrade",
+		"a/uid-a", boot, "claim "+boot+" "+uuid.New(), func() bool { return true })
+	require.True(t, apierrors.IsNotFound(err))
+	require.False(t, ok)
+	require.Len(t, client.Actions(), 1, "do not fall back to another installation's Lease")
 }

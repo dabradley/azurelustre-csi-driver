@@ -32,16 +32,21 @@ import (
 )
 
 const (
-	clientUpgradeLease = "csi-azurelustre-client-upgrade"
+	clientUpgradeLeaseNameEnv = "AZURELUSTRE_CLIENT_UPGRADE_LEASE_NAME"
 )
 
 // Only the node driver has API credentials. The loader owns the request and
 // the driver acknowledges that exact request only after the API commits it.
 func (d *Driver) runClientLease(ctx context.Context) {
+	leaseName := os.Getenv(clientUpgradeLeaseNameEnv)
+	if leaseName == "" {
+		klog.Errorf("%s is not set; voluntary Lustre client switches cannot acquire a Lease", clientUpgradeLeaseNameEnv)
+		return
+	}
 	first := true
 	for ctx.Err() == nil {
 		attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := d.syncClientLease(attempt, first)
+		err := d.syncClientLease(attempt, leaseName, first)
 		cancel()
 		if err != nil {
 			klog.Errorf("Could not coordinate a Lustre client switch (compatible mounts remain available): %v", err)
@@ -56,7 +61,7 @@ func (d *Driver) runClientLease(ctx context.Context) {
 	}
 }
 
-func (d *Driver) syncClientLease(ctx context.Context, first bool) error {
+func (d *Driver) syncClientLease(ctx context.Context, leaseName string, first bool) error {
 	requestPath := filepath.Join(d.clientStateDir, "switch-request")
 	replyPath := filepath.Join(d.clientStateDir, "switch-reply")
 	request, err := os.ReadFile(requestPath) // #nosec G304 -- private node state, not a CSI request path
@@ -93,7 +98,7 @@ func (d *Driver) syncClientLease(ctx context.Context, first bool) error {
 		return errors.New("the Kubernetes Node does not yet report this worker's boot identity")
 	}
 	client := d.kubeClient.CoordinationV1().Leases(strings.TrimSpace(string(namespace)))
-	ok, err := updateClientLease(ctx, client, node.Name+"/"+string(node.UID), bootID, strings.TrimSpace(string(request)),
+	ok, err := updateClientLease(ctx, client, leaseName, node.Name+"/"+string(node.UID), bootID, strings.TrimSpace(string(request)),
 		func() bool {
 			current, readErr := os.ReadFile(requestPath) // #nosec G304 -- private node state
 			return readErr == nil && string(current) == string(request)
@@ -115,8 +120,8 @@ func (d *Driver) syncClientLease(ctx context.Context, first bool) error {
 	return nil
 }
 
-func updateClientLease(ctx context.Context, client coordination.LeaseInterface, node, boot, request string, stillCurrent func() bool) (bool, error) {
-	lease, err := client.Get(ctx, clientUpgradeLease, metav1.GetOptions{})
+func updateClientLease(ctx context.Context, client coordination.LeaseInterface, leaseName, node, boot, request string, stillCurrent func() bool) (bool, error) {
+	lease, err := client.Get(ctx, leaseName, metav1.GetOptions{})
 	if err != nil {
 		return false, err
 	}

@@ -33,8 +33,14 @@ the kernel module are separate steps.
   old build indefinitely. Other healthy workers keep serving mounts and
   switch their kernel clients one at a time when idle.
 
-The node drivers share one Lease, `csi-azurelustre-client-upgrade`, in the
-installation namespace. Only one voluntary replacement of a healthy running
+The node drivers share one Lease in the installation namespace. Helm and the
+AKS extension use the chart's release-specific full name followed by
+`-client-upgrade`; static manifests use `csi-azurelustre-client-upgrade`.
+The `azurelustre` container in any node DaemonSet shows the exact name in
+`AZURELUSTRE_CLIENT_UPGRADE_LEASE_NAME`. Keep the release name and chart naming
+overrides unchanged during an in-place upgrade.
+
+Only one voluntary replacement of a healthy running
 client can be in progress across all OS flavors. While waiting, a worker
 continues to serve its compatible client. No worker is cordoned. Cold startup,
 pod rollouts, and unrelated node or package failures are not counted as upgrades.

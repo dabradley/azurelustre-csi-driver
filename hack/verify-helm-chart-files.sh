@@ -783,6 +783,35 @@ check_service_account_names() {
   echo "ServiceAccount names render correctly (fixed, not overridable)"
 }
 
+check_client_upgrade_lease_names() {
+  local version=$1 release expected names flavor
+  local -a flavors templates=(--show-only templates/client-upgrade-lease.yaml)
+  read -r -a flavors <<<"${ALL_FLAVORS}"
+  for flavor in "${flavors[@]}"; do
+    templates+=(--show-only "templates/node-daemonset-${flavor}.yaml")
+  done
+
+  for release in lease-blue lease-green; do
+    expected="${release}-azurelustre-csi-driver-client-upgrade"
+    if ! names=$(helm template "${release}" "./charts/${version}/azurelustre-csi-driver" \
+      --namespace lease-test --kube-version "${KUBE_VERSION}" "${templates[@]}" |
+      yq eval -N '
+        (select(.kind == "Lease" or .kind == "Role" or .kind == "RoleBinding") | .metadata.name),
+        (select(.kind == "Role") | .rules[].resourceNames[]),
+        (select(.kind == "RoleBinding") | .roleRef.name),
+        (select(.kind == "DaemonSet") | .spec.template.spec.containers[] | select(.name == "azurelustre")
+          | .env[] | select(.name == "AZURELUSTRE_CLIENT_UPGRADE_LEASE_NAME") | .value)' -); then
+      echo "ERROR: could not render or inspect the client upgrade Lease for ${release}" >&2
+      return 1
+    fi
+    if [[ $(sort -u <<<"${names}") != "${expected}" || $(wc -l <<<"${names}") -ne $((5 + ${#flavors[@]})) ]]; then
+      printf 'ERROR: expected %s for the Lease, named RBAC and every node driver; got:\n%s\n' "${expected}" "${names}" >&2
+      return 1
+    fi
+  done
+  echo "Client upgrade Lease names and permissions match each Helm release"
+}
+
 check_node_service_account_tokens() {
   local version=${1}
   local chart_dir="./charts/${version}/azurelustre-csi-driver"
@@ -958,6 +987,11 @@ else
   if ! check_node_service_account_tokens "${version}"; then
     issues_found=true
     failures+=("Driver-only node ServiceAccount credentials check (version: ${version})")
+  fi
+
+  if ! check_client_upgrade_lease_names "${version}"; then
+    issues_found=true
+    failures+=("Release-scoped client upgrade Lease check (version: ${version})")
   fi
 
   if ! check_driver_identity "${version}"; then
