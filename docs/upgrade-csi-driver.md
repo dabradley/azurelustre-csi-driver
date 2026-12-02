@@ -30,7 +30,8 @@ the kernel module are separate steps.
   replacement package is ready, the loader switches automatically after the
   last Lustre mount on that worker is gone and local cleanup has finished.
   A read-only archive mounted around the clock can keep that worker on the
-  old build indefinitely. Other workers update independently.
+  old build indefinitely. Other healthy workers keep serving mounts and
+  switch their kernel clients one at a time when idle.
 
 The node drivers share one Lease, `csi-azurelustre-client-upgrade`, in the
 installation namespace. Only one voluntary replacement of a healthy running

@@ -139,10 +139,11 @@ behavior. Three checks protect different things:
   the loader must establish that the client is idle before claiming it and
   verifying the target. Otherwise the driver and registrar stay stopped.
 - **During a module switch**, the loader changes the idle stack under a node-local
-  lock. The `activation-incomplete` marker keeps fresh mounts out until the
-  target stack passes verification; it does not prevent unmounts after the
-  exclusive lock is released. The state survives pod replacement, not a node
-  reboot with the default runtime directory.
+  lock. The loader clears the `activation-incomplete` marker and allows fresh
+  mounts only after it verifies the target client or the restored previous
+  client. Unmounts can proceed once the exclusive lock is released, even if
+  the marker remains. With the default runtime directory, the marker survives
+  pod replacement but not a node reboot.
 
 For when to bump the generation and which old-client/new-driver combinations
 to test, see [release qualification](../RELEASE.md#choose-the-chart-and-extension-version).
