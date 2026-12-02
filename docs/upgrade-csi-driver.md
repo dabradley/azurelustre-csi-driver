@@ -48,6 +48,19 @@ claim. Never delete or reset a live holder to expedite an upgrade. Installations
 supplying their own RBAC must allow the node ServiceAccount to `get` and
 `update` this named Lease; the loader does not receive API credentials.
 
+When it prepares a new client, the loader also tries to download the kmod for
+the **exact build currently loaded**, for this OS and running kernel. A missing
+or withdrawn previous package does not block the target. Availability is checked
+when the package is downloaded; the loader does not maintain a version list
+or recheck the repository during an offline recovery. For a compatible
+switch, if the healthy previous client was unloaded and the target cannot be
+loaded or verified, the loader tries that previous kmod without overwriting
+the target package. A verified restoration reopens mounts, releases the Lease,
+and delays the next target attempt for at least five minutes. Check the loader
+log and the **loaded** build; a successful fallback is not adoption of the fix.
+The extra files are temporary in the loader container, not cached on the node
+or shared across replacement pods. An interrupted attempt retries the target.
+
 A completed rollout means the driver pods have updated, **not** that every
 worker is running a kernel fix. For a time-sensitive fix,
 [verify the loaded build on each worker](#verify-an-upgrade).
@@ -200,7 +213,7 @@ or `kubectl edit` to update a Helm or extension installation.
 | `ready-to-activate` | The target is prepared and the node was idle when checked. Let the loader run its next check; a new mount may have arrived in the meantime. |
 | `waiting-for-lease` | The target is prepared. The node driver is waiting for the shared switch slot; a healthy resident client continues to serve. |
 | `changing` or `awaiting-verification` | The loader is changing the stack or verifying the target. Kubelet retries new mounts. Check again; if this persists, inspect the loader logs for module or LNet errors. |
-| `activation-incomplete` | An interrupted or failed switch has not finished. The loader retries the target, not the old package. Fix the reported load or health-check error; do not clear the marker or force an unload. |
+| `activation-incomplete` | The switch was interrupted, or the target and any available fallback have not been verified. New mounts retry. Fix the reported load or health-check error; do not clear the marker, reset the Lease, or force an unload. |
 | `generation-mismatch(recorded/required)` | The loader has not established that this driver can take over the node's mounts. See [blocked startup and stranded mounts](#recover-a-stranded-mount-on-one-node). |
 | `usage-unknown` or `unknown` | The check could not establish client use or read the node's status. Check the worker, plugin pod, logs, and your diagnostic permissions. Do not drain a node based on this result. |
 

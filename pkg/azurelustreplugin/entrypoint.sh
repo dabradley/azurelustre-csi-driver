@@ -76,13 +76,17 @@ function add_net_interfaces() {
 
 # A warm loader can configure resident modules without their files in its container.
 function load_missing_module() {
-  [[ -d "${module_dir}/$1" ]] || modprobe -v "$@"
+  local root="$1"
+  shift
+  local -a args=()
+  if [[ -n "${root}" ]]; then args=(-d "${root}"); fi
+  [[ -d "${module_dir}/$1" ]] || modprobe -v "${args[@]}" "$@"
 }
 
 # load_lnet loads the LNet/Lustre client kernel modules and configures the LNet
 # tcp network. The loader calls it under the exclusive client lock.
 function load_lnet() {
-  local init_lnet="true"
+  local init_lnet="true" root="${1:-}"
 
   if [[ -d /sys/module/lnet ]]; then
     local tcp_net_show all_net_show
@@ -104,8 +108,8 @@ function load_lnet() {
 
   if [[ "${init_lnet}" == "true" ]]; then
     echo "$(date -u) Loading the LNet."
-    load_missing_module lnet || return 1
-    load_missing_module ksocklnd skip_mr_route_setup=1 || return 1
+    load_missing_module "${root}" lnet || return 1
+    load_missing_module "${root}" ksocklnd skip_mr_route_setup=1 || return 1
     timeout 10 lnetctl lnet configure || return 1
 
     add_net_interfaces || return 1
@@ -114,8 +118,8 @@ function load_lnet() {
   fi
 
   echo "$(date -u) Enabling Lustre client kernel modules."
-  load_missing_module mgc || return 1
-  load_missing_module lustre || return 1
+  load_missing_module "${root}" mgc || return 1
+  load_missing_module "${root}" lustre || return 1
 
   echo "$(date -u) Enabled Lustre client kernel modules."
 }
@@ -154,6 +158,8 @@ function reconcile_lnet() {
 client_dir=/run/azurelustre-csi
 module_dir=/sys/module
 client_probe=/app/readinessProbe.sh
+fallback_root=""
+fallback_version=""
 # Bump only when this driver can no longer use or unpublish the old mounts.
 readonly mount_state_generation=1
 
@@ -252,7 +258,7 @@ function release_unused_slot() {
     if switch_reply_matches "${request}"; then rm -f -- "${client_dir}/switch-request" "${client_dir}/switch-reply"; fi
     return
   fi
-  if target_loaded || ! target_prepared || ! client_idle; then finish_switch_slot; fi
+  if client_loaded || ! target_prepared || ! client_idle; then finish_switch_slot; fi
 }
 
 function initialize_switch_slot() {
@@ -327,9 +333,9 @@ function target_prepared() {
   done
 }
 
-function target_loaded() {
+function client_loaded() {
   local module
-  [[ "$(loaded_lustre_version)" == "$(wanted_module_version)" ]] || return 1
+  [[ "$(loaded_lustre_version)" == "${1:-$(wanted_module_version)}" ]] || return 1
   for module in lnet ksocklnd mgc lustre; do
     [[ -d "${module_dir}/${module}" ]] || return 1
   done
@@ -350,8 +356,8 @@ function report_client_status() (
   if [[ "${recorded}" != "${mount_state_generation}" ]]; then
     state="generation-mismatch(${recorded}/${mount_state_generation})"
   elif [[ -e "${client_dir}/activation-incomplete" ]]; then
-    if target_loaded; then state=awaiting-verification; else state=activation-incomplete; fi
-  elif target_loaded; then
+    if client_loaded; then state=awaiting-verification; else state=activation-incomplete; fi
+  elif client_loaded; then
     state=current
   elif ! target_prepared; then
     state=target-not-prepared
@@ -370,19 +376,20 @@ function report_client_status() (
 
 # Called under a shared lock, both immediately after loading and after a restart.
 function verify_activation() {
+  local expected="${1:-$(wanted_module_version)}"
   check_mount_generation || return 1
-  if [[ ! -e "${client_dir}/activation-incomplete" ]] || ! target_loaded; then
-    echo "Lustre activation state changed before verification; the loader will retry."
+  if [[ ! -e "${client_dir}/activation-incomplete" ]] || ! client_loaded "${expected}"; then
+    echo "Lustre activation state changed before verifying ${expected}; the loader will retry."
     return 1
   fi
   # The parent owns the lock; a probe subprocess must not keep it alive.
   timeout -k 1s 10s "${client_probe}" --locked 9>&- || {
-    echo "Lustre $(wanted_module_version) health check failed (exit $?, 10s timeout); the loader will retry."
+    echo "Lustre ${expected} health check failed (exit $?, 10s timeout); the loader will retry."
     return 1
   }
   rm -f -- "${client_dir}/activation-incomplete" || return 1
   finish_switch_slot || return 1
-  echo "$(date -u) Activated and verified Lustre client $(wanted_module_version)."
+  echo "$(date -u) Activated and verified Lustre client ${expected}."
 }
 
 function unload_client() {
@@ -390,13 +397,32 @@ function unload_client() {
   timeout -k 1 "$1" lustre_rmmod && ! stack_loaded
 }
 
-# Changes the stack under the exclusive lock, then verifies it under a shared
-# lock. If interrupted after the marker is created, retry only the target build.
+function load_and_verify_client() {
+  local expected="$1" root="${2:-}"
+  load_lnet "${root}" || { echo "Could not load and configure Lustre ${expected}." >&2; return 1; }
+  flock -s -n -E 75 9 || return $?
+  verify_activation "${expected}"
+}
+
+# After a failed verification the lock is shared. Reacquire exclusive access
+# and recheck this exact attempt before touching a partial target stack.
+function restore_previous_client() {
+  local request="$1" wanted="$2" current
+  flock -x -w 2 -E 75 9 || return $?
+  [[ -e "${client_dir}/activation-incomplete" && "$(<"${client_dir}/switch-request")" == "${request}" ]] &&
+    switch_reply_matches "${request}" && check_mount_generation && client_idle || return 1
+  current=$(loaded_lustre_version) || return 1
+  [[ -z "${current}" || "${current}" == "${wanted}" || "${current}" == "${fallback_version}" ]] || return 1
+  if stack_loaded; then unload_client 15 || return 1; fi
+  load_and_verify_client "${fallback_version}" "${fallback_root}"
+}
+
 function activate_client() {
-  local loaded wanted
+  local loaded wanted rollback_request="" rc
+  check_mount_generation || return 1
   loaded=$(loaded_lustre_version) || return 1
   wanted=$(wanted_module_version)
-  if [[ ! -e "${client_dir}/activation-incomplete" ]] && target_loaded; then
+  if [[ ! -e "${client_dir}/activation-incomplete" ]] && client_loaded; then
     if [[ "$1" == startup ]]; then load_lnet || return 1; fi
     finish_switch_slot
     return $?
@@ -405,7 +431,7 @@ function activate_client() {
     if [[ ! -e "${client_dir}/activation-incomplete" ]]; then finish_switch_slot || return 1; fi
     return 75
   fi
-  if ! target_loaded && ! target_prepared; then
+  if ! client_loaded && ! target_prepared; then
     echo "Target Lustre modules for ${wanted} are not ready; leaving the running stack alone."
     return 1
   fi
@@ -417,16 +443,23 @@ function activate_client() {
         return 1
       fi
       request_switch_slot || return $?
+      if [[ -n "${fallback_root}" && "${loaded}" == "${fallback_version}" ]]; then
+        rollback_request=$(<"${client_dir}/switch-request")
+      fi
     fi
     unload_client 15 || { echo "Could not finish unloading Lustre; the loader will retry."; return 1; }
   fi
   : >"${client_dir}/activation-incomplete" || return 1
-  load_lnet || { echo "Could not load and configure Lustre ${wanted}; the loader will retry."; return 1; }
-
-  # Conversion is not atomic. Recheck what we are verifying after taking
-  # the shared lock. The marker still blocks fresh mounts, but not unmounts.
-  flock -s -n -E 75 9 || return $?
-  verify_activation
+  if load_and_verify_client "${wanted}"; then return 0; else rc=$?; fi
+  if [[ -n "${rollback_request}" && "${rc}" != 75 ]]; then
+    echo "Target ${wanted} failed; attempting to restore the previous running client ${fallback_version}." >&2
+    if restore_previous_client "${rollback_request}" "${wanted}"; then
+      echo "Restored and verified ${fallback_version}; the desired client is still ${wanted}." >&2
+      return 76
+    fi
+    echo "Could not verify restoration of ${fallback_version}; keeping the upgrade slot for recovery." >&2
+  fi
+  return "${rc}"
 }
 
 function stop_idle_client() {
@@ -642,6 +675,13 @@ function setup_pmc_repo_ubuntu() {
 
 # ---- package install (per OS) ----
 
+function rpm_kernel_suffix() {
+  local kernel="$1" arch
+  arch=$(uname -m) || return 1
+  kernel=${kernel%."${arch}"}
+  printf '%s\n' "${kernel//[-_]/.}"
+}
+
 # full_package_spec prints the kernel-pinned metapackage (kmod + kernel + utils)
 # that the loader installs.
 function full_package_spec() {
@@ -651,7 +691,7 @@ function full_package_spec() {
     # Transform kernel version for RPM package name:
     # e.g. 6.6.139.1-1.azl3.x86_64 -> 6.6.139.1.1.azl3
     local kernelPkgVersion
-    kernelPkgVersion=$(echo "${kernelVersion}" | sed -e "s/\.$(uname -m)$//" | sed -re 's/[-_]/\./g')
+    kernelPkgVersion=$(rpm_kernel_suffix "${kernelVersion}") || return 1
     echo "${pkgName}-${kernelPkgVersion}"
   else
     echo "${pkgName}=${kernelVersion}"
@@ -830,8 +870,72 @@ function fetch_kernel_package() {
   done
 }
 
+function unpack_previous_kmod() (
+  local source="$1" root="$2" kernel pkg arch signature tree info module path
+  local -a archives
+  kernel=$(uname -r) || return 1
+  mkdir -- "${root}/archives" && cd "${root}/archives" || return 1
+  if [[ "${osFamily}" == ubuntu ]]; then
+    pkg="kmod-lustre-client-${kernel}-${source//_/-}"
+    arch=$(dpkg --print-architecture) || return 1
+    timeout -k 2 60 apt-get download "${pkg}:${arch}" || return 1
+    archives=(./*.deb)
+    [[ "${#archives[@]}" == 1 && -f "${archives[0]}" &&
+       "$(dpkg-deb -f "${archives[0]}" Package)" == "${pkg}" &&
+       "$(dpkg-deb -f "${archives[0]}" Architecture)" == "${arch}" ]] || return 1
+    dpkg-deb -x "${archives[0]}" "${root}" || return 1
+  else
+    arch=$(uname -m) || return 1
+    pkg="kmod-lustre-client-$(rpm_kernel_suffix "${kernel}")-${source}"
+    timeout -k 2 60 tdnf -y --downloadonly --downloaddir="${PWD}" --disablerepo='*' \
+      --enablerepo=amlfs install "${pkg}" || return 1
+    archives=(./"${pkg}"-*.rpm)
+    [[ "${#archives[@]}" == 1 && -f "${archives[0]}" &&
+       "$(rpm -qp --qf '%{NAME} %{ARCH}' "${archives[0]}")" == "${pkg} ${arch}" ]] || return 1
+    signature=$(LC_ALL=C rpmkeys --checksig --verbose "${archives[0]}") &&
+      grep -Eq 'Signature.*: OK$' <<<"${signature}" || return 1
+    rpm2cpio "${archives[0]}" | bsdtar --no-same-owner -xf - -C "${root}" || return 1
+  fi
+  cd "${root}" && rm -rf -- "${root}/archives" || return 1
+
+  # Keep the installed target tree untouched. Both merged-/usr layouts must
+  # resolve the extracted modules; only stock kernel dependencies are shared.
+  if [[ -d usr/lib/modules && ! -e lib ]]; then ln -s usr/lib lib || return 1; fi
+  if [[ ! -e usr/lib ]]; then mkdir -p usr && ln -s ../lib usr/lib || return 1; fi
+  tree="lib/modules/${kernel}"
+  [[ -d "${tree}" ]] || return 1
+  if [[ -d "/${tree}/kernel" && ! -e "${tree}/kernel" ]]; then ln -s "/${tree}/kernel" "${tree}/kernel" || return 1; fi
+  for info in modules.order modules.builtin modules.builtin.modinfo; do
+    if [[ -f "/${tree}/${info}" && ! -e "${tree}/${info}" ]]; then ln -s "/${tree}/${info}" "${tree}/${info}" || return 1; fi
+  done
+  depmod -b "${root}" "${kernel}" || return 1
+  [[ "$(modinfo -b "${root}" -k "${kernel}" -F version lustre)" == "${source}" &&
+     "$(modinfo -b "${root}" -k "${kernel}" -F vermagic lustre)" == "${kernel} "* ]] || return 1
+  for module in lnet ksocklnd mgc lustre; do
+    path=$(modinfo -b "${root}" -k "${kernel}" -n "${module}") && path=$(readlink -f -- "${path}") || return 1
+    [[ "${path}" == "${root}/"* ]] && modprobe -d "${root}" -S "${kernel}" --show-depends "${module}" >/dev/null || return 1
+  done
+)
+
+function discard_previous_kmod() {
+  if [[ -n "${fallback_root}" ]]; then rm -rf -- "${fallback_root}" || return 1; fi
+  fallback_root=""
+  fallback_version=""
+}
+
+function prepare_previous_kmod() {
+  local source="$1"
+  [[ "${source}" =~ ^[0-9][a-zA-Z0-9.+_-]*_[a-zA-Z0-9.+_-]+$ ]] || return 1
+  fallback_root=$(mktemp -d -- "${TMPDIR:-/var/tmp}/azurelustre-kmod.XXXXXXXX") || return 1
+  if ! unpack_previous_kmod "${source}" "${fallback_root}"; then
+    discard_previous_kmod || return 1
+    return 1
+  fi
+  fallback_version="${source}"
+}
+
 function run_loader() {
-  local phase=startup rc have_kernel_package=false
+  local phase=startup rc have_kernel_package=false previous retry_after=0
   # Never coordinate against a private container file with the same name.
   mountpoint -q "${client_dir}" || { echo "Missing node client state volume at ${client_dir}."; return 1; }
   until try_client_lock -x initialize_switch_slot; do sleep "${RECONCILE_INTERVAL_SECONDS}"; done
@@ -843,25 +947,37 @@ function run_loader() {
   fi
   until try_client_lock -s check_mount_generation || try_client_lock -x claim_mount_generation; do sleep "${RECONCILE_INTERVAL_SECONDS}"; done
   trap 'trap "" TERM INT; echo "$(date -u) Checking for idle Lustre modules on termination."; teardown_lnet; exit 0' TERM INT
+  trap discard_previous_kmod EXIT
   set +o xtrace
   if [[ "${have_kernel_package}" == false ]]; then
     check_loaded_module_version
-    if [[ -e "${client_dir}/activation-incomplete" ]] && target_loaded; then
+    if [[ -e "${client_dir}/activation-incomplete" ]] && client_loaded; then
       # Verification may have been interrupted after the kernel work was complete.
       if try_client_lock -s verify_activation; then phase=running; fi
     fi
   fi
   while true; do
-    if [[ "${have_kernel_package}" == false ]] && ! target_loaded; then
+    if [[ "${have_kernel_package}" == false ]] && ! client_loaded; then
       fetch_kernel_package
       have_kernel_package=true
+      previous=$(loaded_lustre_version) || return 1
+      if [[ -n "${previous}" && "${previous}" != "$(wanted_module_version)" && ! -e "${client_dir}/activation-incomplete" ]]; then
+        if ! prepare_previous_kmod "${previous}"; then
+          echo "Previous kmod ${previous} could not be prepared; continuing with the target without automatic rollback." >&2
+        fi
+      fi
     fi
-    if [[ "${phase}" == startup || -e "${client_dir}/activation-incomplete" ]] || ! target_loaded; then
+    if (( SECONDS >= retry_after )) && { [[ "${phase}" == startup || -e "${client_dir}/activation-incomplete" ]] || ! client_loaded; }; then
       if try_client_lock -x activate_client "${phase}"; then
         phase=running
+        if client_loaded; then discard_previous_kmod || return 1; fi
       else
         rc=$?
-        if [[ "${rc}" != 75 ]]; then echo "$(date -u) Lustre activation failed (${rc}); will retry."; fi
+        case "${rc}" in
+          75) ;;
+          76) phase=running; retry_after=$((SECONDS + 300)); echo "Continuing on ${fallback_version}; next target attempt in at least five minutes." ;;
+          *) echo "$(date -u) Lustre activation failed (${rc}); will retry." ;;
+        esac
       fi
     fi
     reconcile_and_wait

@@ -34,7 +34,7 @@ func loaderFixture(t *testing.T) func(string) {
 	for _, sub := range []string{"bin", "state", "sys/lustre", "sys/lnet", "sys/ksocklnd", "sys/mgc", "sys/obdclass"} {
 		require.NoError(t, os.MkdirAll(filepath.Join(root, sub), 0o700))
 	}
-	for _, name := range []string{"flock", "timeout", "cat", "rm", "rmdir", "mkdir", "mv", "date", "sleep", "stat", "touch"} {
+	for _, name := range []string{"flock", "timeout", "cat", "rm", "rmdir", "mkdir", "mktemp", "mv", "date", "sleep", "stat", "touch"} {
 		p, err := exec.LookPath(name)
 		require.NoError(t, err)
 		require.NoError(t, os.Symlink(p, filepath.Join(bin, name)))
@@ -68,7 +68,13 @@ module_dir=$ROOT/sys
 client_probe=$ROOT/bin/probe
 LUSTRE_VERSION=2.17.0
 CLIENT_SHA_SUFFIX=28-gnew
-switch_reply_matches() { [[ ! -e "$ROOT/lease-busy" ]]; }
+# Simulate the credentialed node driver acknowledging a committed request.
+mv() {
+  command mv "$@" || return 1
+  if [[ "${*: -1}" == "$client_dir/switch-request" && ! -e "$ROOT/lease-busy" ]]; then
+    cat "$client_dir/switch-request" >"$client_dir/switch-reply"
+  fi
+}
 load_lnet() {
   if flock -sn "$client_dir/lustre-client.lock" cat /dev/null; then
     echo "module loading did not hold the exclusive lock" >&2
@@ -118,10 +124,14 @@ rc=0; try_client_lock -x activate_client running || rc=$?
 [[ "$rc" == 75 && ! -s "$ROOT/actions" && ! -e "$client_dir/activation-incomplete" ]]
 request=$(<"$client_dir/switch-request")
 [[ "$request" == "claim "* ]]
+echo "claim old-boot old-attempt" >"$client_dir/switch-reply"
+rc=0; try_client_lock -x activate_client running || rc=$?
+[[ "$rc" == 75 && ! -s "$ROOT/actions" ]]
 # A workload arrived before the driver acknowledged the claim. Give it back
 # without unloading the old client or gating publishes.
 echo 1 >"$module_dir/lustre/refcnt"
 rm "$ROOT/lease-busy"
+printf '%s\n' "$request" >"$client_dir/switch-reply"
 rc=0; try_client_lock -x activate_client running || rc=$?
 [[ "$rc" == 75 && ! -s "$ROOT/actions" && "$(<"$client_dir/switch-request")" == "done ${request#claim }" ]]
 echo 0 >"$module_dir/lustre/refcnt"
@@ -238,6 +248,8 @@ rc=0; try_client_lock -x activate_client startup || rc=$?
 func TestLoaderStartupServesCompatibleClientWhileKernelPackageIsMissing(t *testing.T) {
 	run := loaderFixture(t)
 	run(`
+old=2.17.0_24_gf517bc4
+echo "$old" >"$module_dir/lustre/version"
 echo 1 >"$client_dir/mount-state-generation"
 echo 1 >"$module_dir/lustre/refcnt"
 rm -- "$ROOT/package"
@@ -248,6 +260,12 @@ setup_pmc_repo() { :; }
 prepare_depmod_stub() { :; }
 uname() { echo test-kernel; }
 sleep() { :; }
+prepare_previous_kmod() {
+  [[ "$1" == "$old" && -e "$ROOT/package" ]] || exit 1
+  flock -xn "$client_dir/lustre-client.lock" cat /dev/null || exit 1
+  : >"$ROOT/missing-previous-package"
+  return 1
+}
 function /app/useAzureAptMirror.sh() {
   # A slow repository must not hold off new CSI operations.
   flock -xn "$client_dir/lustre-client.lock" cat /dev/null || { echo "Package download held the client lock"; exit 1; }
@@ -276,15 +294,15 @@ reconcile_and_wait() {
   [[ -f "$ROOT/utils" && ! -e "$client_dir/activation-incomplete" ]]
   case "$cycle" in
     0) # Busy startup: the resident stack is available to other lock holders.
-      [[ "$(loaded_lustre_version)" == old && "$(lustre_module_refcnt)" == 1 && ! -s "$ROOT/actions" ]]
+      [[ "$(loaded_lustre_version)" == "$old" && "$(lustre_module_refcnt)" == 1 && ! -s "$ROOT/actions" ]]
       try_client_lock -s cat "$module_dir/lustre/version"
       echo 0 >"$module_dir/lustre/refcnt";;
     1) # Even when idle, don't discard the working client before its replacement exists.
-      [[ "$(loaded_lustre_version)" == old && ! -s "$ROOT/actions" && -e "$ROOT/refreshed" ]]
+      [[ "$(loaded_lustre_version)" == "$old" && ! -s "$ROOT/actions" && -e "$ROOT/refreshed" ]]
       echo 1 >"$module_dir/lustre/refcnt"
       : >"$ROOT/published";;
     2) # The package has arrived but a new workload holds the resident module.
-      [[ -f "$ROOT/package" && "$(loaded_lustre_version)" == old && ! -s "$ROOT/actions" ]]
+      [[ -f "$ROOT/package" && -f "$ROOT/missing-previous-package" && "$(loaded_lustre_version)" == "$old" && ! -s "$ROOT/actions" ]]
       echo 0 >"$module_dir/lustre/refcnt";;
     3)
       [[ "$(loaded_lustre_version)" == "$(wanted_module_version)" && "$(cat "$ROOT/actions")" == $'unload\nload\nhealth' ]]
@@ -317,6 +335,105 @@ try_client_lock -x activate_client running
 try_client_lock -x activate_client running
 [[ "$(cat "$ROOT/actions")" == $'unload\nload\nhealth' && "$(loaded_lustre_version)" == "$(wanted_module_version)" && ! -e "$client_dir/activation-incomplete" ]]
 `)
+}
+
+func TestPreviousKmodDownloadUsesSourceAndRunningKernel(t *testing.T) {
+	for _, tt := range []struct{ os, kernel, expected string }{
+		{"ubuntu", "6.8.0-1073-azure", "kmod-lustre-client-6.8.0-1073-azure-2.17.0-24-gf517bc4:amd64"},
+		{"azurelinux", "6.6.161.1-1.azl3.x86_64", "kmod-lustre-client-6.6.161.1.1.azl3-2.17.0_24_gf517bc4"},
+	} {
+		t.Run(tt.os, func(t *testing.T) {
+			loaderFixture(t)(`
+osFamily=` + tt.os + `
+TMPDIR=$ROOT
+uname() { if [[ "$1" == -r ]]; then echo ` + tt.kernel + `; else echo x86_64; fi; }
+dpkg() { [[ "$1" == --print-architecture ]] && echo amd64; }
+timeout() {
+  [[ "$1 $2 $3" == "-k 2 60" && "$PWD" == "$ROOT"/azurelustre-kmod.*/archives ]] || exit 1
+  shift 3
+  case "$1" in
+    apt-get) [[ "$2" == download ]] || exit 1;;
+    tdnf) [[ "$*" == *--downloadonly* && "${*: -2:1}" == install ]] || exit 1;;
+    *) exit 1;;
+  esac
+  printf '%s\n' "${*: -1}" >"$ROOT/downloaded-name"
+  printf '%s\n' "$PWD" >"$ROOT/downloaded-into"
+  return 1
+}
+if prepare_previous_kmod 2.17.0_24_gf517bc4; then exit 1; fi
+[[ "$(<"$ROOT/downloaded-name")" == "` + tt.expected + `" && ! -e "$(<"$ROOT/downloaded-into")" ]]
+[[ -z "$fallback_version" && -z "$fallback_root" && ! -e "$client_dir/activation-incomplete" ]]
+`)
+		})
+	}
+}
+
+func TestLoaderRestoresTheResidentKmodAfterTargetFailure(t *testing.T) {
+	tests := []struct{ name, setup, expected string }{
+		{
+			"target fails to load", `: >"$ROOT/fail-load"`,
+			`[[ "$rc" == 76 && "$(loaded_lustre_version)" == "$old" ]]
+[[ "$(cat "$ROOT/actions")" == $'unload\ntry-target\ntry-previous' ]]`,
+		},
+		{
+			"target fails verification and is unloaded before recovery", `: >"$ROOT/fail-health"`,
+			`[[ "$rc" == 76 && "$(loaded_lustre_version)" == "$old" ]]
+[[ "$(cat "$ROOT/actions")" == $'unload\ntry-target\nunload\ntry-previous' ]]`,
+		},
+		{
+			"different source was downloaded", `fallback_version=2.17.0_23_g1234567; : >"$ROOT/fail-load"`,
+			`[[ "$rc" != 0 && "$rc" != 76 && ! -d "$module_dir/lustre" && "$(cat "$ROOT/actions")" == $'unload\ntry-target' ]]`,
+		},
+		{
+			"previous client also fails verification", `: >"$ROOT/fail-health"; : >"$ROOT/fail-previous"`,
+			`[[ "$rc" != 0 && "$rc" != 76 && "$(cat "$ROOT/actions")" == $'unload\ntry-target\nunload\ntry-previous' ]]`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			loaderFixture(t)(`
+old=2.17.0_24_gf517bc4
+echo "$old" >"$module_dir/lustre/version"
+fallback_version=$old
+fallback_root="$ROOT/previous"
+cat >"$client_probe" <<'PROBE'
+#!/bin/bash
+set -eu
+[[ "$1" == --locked ]]
+[[ -f "$ROOT/state/activation-incomplete" ]] || exit 0
+case "$(<"$ROOT/sys/lustre/version")" in
+  2.17.0_24_gf517bc4) [[ ! -e "$ROOT/fail-previous" ]];;
+  *) [[ ! -e "$ROOT/fail-health" ]];;
+esac
+PROBE
+load_lnet() {
+  local version
+  if flock -sn "$client_dir/lustre-client.lock" cat /dev/null; then echo "load was not exclusive" >&2; return 1; fi
+  if [[ -z "$1" ]]; then
+    echo try-target >>"$ROOT/actions"
+    [[ ! -e "$ROOT/fail-load" ]] || return 1
+    version=$(wanted_module_version)
+  else
+    [[ "$1" == "$ROOT/previous" && ! -d "$module_dir/lustre" ]] || return 1
+    echo try-previous >>"$ROOT/actions"
+    version=$old
+  fi
+  mkdir -p "$module_dir"/{lustre,mgc,lnet,ksocklnd,obdclass}
+  echo "$version" >"$module_dir/lustre/version"
+  echo 0 >"$module_dir/lustre/refcnt"
+}
+` + tt.setup + `
+rc=0; try_client_lock -x activate_client running || rc=$?
+` + tt.expected + `
+if [[ "$rc" == 76 ]]; then
+  [[ ! -e "$client_dir/activation-incomplete" && "$(<"$client_dir/switch-request")" == "done "* ]]
+else
+  [[ -e "$client_dir/activation-incomplete" && "$(<"$client_dir/switch-request")" == "claim "* ]]
+fi
+[[ "$(<"$ROOT/package")" == "$(wanted_module_version)" ]]
+`)
+		})
+	}
 }
 
 func TestLoaderRecoversUnverifiedSwitchAfterRestart(t *testing.T) {
