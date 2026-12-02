@@ -30,8 +30,8 @@ updates:
     open-pull-requests-limit: 10
     ignore:
       # Keep Kubernetes release-family upgrades coordinated with the Azure
-      # cloud provider. Select published module versions and verify compatibility
-      # deliberately rather than relying on staging-module replacement updates.
+      # cloud provider. Use published module versions and verify compatibility;
+      # staging-module replace directives are no longer needed.
       - dependency-name: "k8s.io/*"
       # Provider/client minor upgrades can change the Azure SDK types they share.
       - dependency-name: "sigs.k8s.io/cloud-provider-azure"

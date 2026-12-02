@@ -104,27 +104,81 @@ completed cancellation-driven shutdown returns `nil`.
 Driver and test-client constructors return errors to their callers rather than
 terminating the process. Canonical unit tests include the Azure client helper's
 synthetic constructor tests; they do not authenticate or contact Azure.
+The Azure test helper uses Track 2 cloud configuration for both credentials and
+ARM requests. Public, China and US Government cloud names and aliases are
+case-insensitive; unknown names fail instead of silently selecting the public
+cloud. The retired `AzureGermanCloud` is rejected; current German regions use
+`AzurePublicCloud`.
+Test resource-group cleanup returns lookup, deletion and polling errors to the
+caller instead of hiding teardown failures. A confirmed missing group is a
+successful no-op; a polling timeout does not establish that deletion completed.
 
 &nbsp;
 
-### Automated dependency updates
+### Volume statistics
 
-[Dependabot](../.github/dependabot.yml) reads its configuration from the default
-branch, `main`, and opens routine version-update PRs against `development`.
-Update the policy on `main` separately from runtime changes on `development`.
+Use the published Kubernetes modules rather than importing `k8s.io/kubernetes`.
+The driver implements `NodeGetVolumeStats` with `golang.org/x/sys/unix.Statfs`,
+returning filesystem byte and inode counters through CSI. These are the mounted
+filesystem's counters, not a directory traversal or per-PVC quota measurement.
+Keep used space based on free blocks, not blocks available to users, so reserved
+blocks are not counted as used.
 
-Routine Go updates have a limit of ten open PRs. Azure SDK and CSI minor/patch
-updates remain grouped by family; other dependencies receive individual PRs.
+### Kubernetes dependencies
+
+[Module verification](../hack/verify-gomod.sh), run by `make verify`, rejects
+`k8s.io/kubernetes` anywhere in the resolved dependency graph, including
+transitive dependencies and replacement targets. Other replacement directives
+are not prohibited.
+
+Use ordinary `go get` commands for dependency updates, followed by
+`go mod tidy` and `go mod vendor`. Keep Kubernetes release-family versions
+compatible with the Azure cloud-provider modules and review Go/tool requirements.
+Then run `make verify` and `make sanity-test-local`.
+
+The driver reuses the Azure cloud-provider configuration, cache and operation
+metrics packages, but does not instantiate the full cloud provider. Keep
+`sigs.k8s.io/cloud-provider-azure/pkg/provider` out of production and test imports:
+its cloud-controller implementation brings unrelated VM, load-balancer and route
+clients into the build. Driver authentication and ARM clients are constructed
+directly through the Azure SDK. The root cloud-provider module remains required
+for the reused packages, so its dependency and Go-version requirements still apply.
+
+#### Automated dependency updates
+
+[Dependabot](../.github/dependabot.yml) opens routine Go version updates against
+`development`, with at most ten open PRs. Azure SDK and CSI minor/patch updates
+remain grouped by family; other dependencies receive individual PRs.
+
 The Azure cloud provider and its submodules have a separate patch-only group.
-Their minor and major updates are ignored because shared Azure SDK types can
-change, including in minor updates of the `v0` client modules. Kubernetes and
-larger provider-family updates require deliberate version selection and
-compatibility verification.
+Minor and major version updates are explicitly ignored, including minor updates
+of the `v0` client modules, because their shared Azure SDK types can change.
+Kubernetes updates and larger provider-family updates require deliberate version
+selection and compatibility verification.
 
-Patch-only updates are not guaranteed compatible and are not a Go-version
-ceiling. CI still checks every candidate. The policy does not change Actions
-settings or security-update behavior: security updates use the default branch
-rather than the non-default version-update target.
+Patch-only updates are not guaranteed compatible and do not impose a Go-version
+ceiling. CI still checks every candidate. This policy does not change the GitHub
+Actions configuration or security-update behavior; the non-default target branch
+scopes these settings to routine version updates.
+
+### Ubuntu mirror startup tests
+
+`go test ./pkg/azurelustreplugin -run '^TestMirrorSelectionHTTP$'` uses real
+curl on loopback to check range responses and skipping a previously failed
+mirror. [verify-ubuntu-mirror-budget.sh](../hack/verify-ubuntu-mirror-budget.sh)
+tests the acquisition deadlines directly in Bash as part of `make verify`.
+The Linux probe test uses `/bin/bash` and looks for curl and GNU `timeout` in
+`/usr/bin` and `/bin`. Neither check needs Docker, APT, or a public mirror.
+
+After `make container`, run `make test-ubuntu-mirror-images` (also run by Linux
+CI). With networking disabled, the check uses `apt-get --print-uris update` to
+verify the Ubuntu and third-party source URLs. It also runs `--download` with
+real APT and no remote indexes: a one-time update failure must switch mirrors
+and recover with two already-installed packages. A missing second package must
+trigger a retry on the alternate and fail when the budget expires. Neither
+case downloads or installs a `.deb`.
+See [Ubuntu startup diagnostics](csi-debug.md#slow-ubuntu-package-downloads-during-startup)
+for the selection and retry policy.
 
 ### Verify Helm chart source changes
 
@@ -190,6 +244,25 @@ az acr task create --name purge-old-images \
 
 Note: This builds images from the local Dockerfile for development and testing.
 Production images are built through DALEC (see below).
+
+#### Ubuntu build mirror
+
+Local Docker builds use the base image's APT sources by default. To build the
+driver and all amd64 images locally, using Azure's mirror for the Ubuntu images:
+
+```sh
+make container UBUNTU_BUILD_MIRROR=http://azure.archive.ubuntu.com/ubuntu/
+```
+
+For a single Ubuntu image, run `make quicklustre` first, then pass the same
+setting to `make docker-build-jammy` or `make docker-build-noble`.
+
+Supply a repository URL that serves the base, updates, backports, and security suites for the target
+architecture. For Noble on ARM64, use `http://azure.ports.ubuntu.com/ubuntu-ports/`
+to select Azure. Do not include credentials in a Docker build argument.
+The build uses the specified mirror without probing or switching. The finished
+image retains its original APT sources, and node startup still selects its own
+mirrors. Azure Linux and production DALEC builds are unaffected.
 
 &nbsp;
 

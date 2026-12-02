@@ -80,6 +80,10 @@ but it cannot detect a `CreateVolume` operation that has not produced a PV. It
 also does not run on ordinary pod termination. A successful shutdown is not a
 substitute for these pre-uninstall checks.
 
+Starting with v1.0.0, moving from 0.x to 1.x requires a clean driver reinstall.
+Use the [migration procedure](docs/install-csi-driver.md#migrate-from-0x-to-1x)
+to preserve and reattach any Lustre filesystems you intend to keep.
+
 For startup failures, unexpected restarts, or cleanup timeouts, use the
 [driver lifecycle troubleshooting steps](docs/csi-debug.md#driver-startup-and-shutdown-failures).
 

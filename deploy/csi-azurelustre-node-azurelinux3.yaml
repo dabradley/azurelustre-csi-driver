@@ -8,7 +8,7 @@ metadata:
     app.kubernetes.io/component: node
     app.kubernetes.io/name: azurelustre-csi-driver
     app.kubernetes.io/part-of: azurelustre-csi-driver
-    app.kubernetes.io/version: v0.7.0
+    app.kubernetes.io/version: latest
     app: csi-azurelustre-node
     flavor: azurelinux3
 spec:
@@ -28,12 +28,13 @@ spec:
         app.kubernetes.io/component: node
         app.kubernetes.io/name: azurelustre-csi-driver
         app.kubernetes.io/part-of: azurelustre-csi-driver
-        app.kubernetes.io/version: v0.7.0
+        app.kubernetes.io/version: latest
         flavor: azurelinux3
     spec:
       hostNetwork: true
       dnsPolicy: Default
       serviceAccountName: csi-azurelustre-node-sa
+      automountServiceAccountToken: false
       nodeSelector:
         kubernetes.io/os: linux
         kubernetes.io/arch: amd64
@@ -79,7 +80,7 @@ spec:
         # termination its SIGTERM handler unloads the modules so nothing is left
         # behind when the driver is uninstalled.
         - name: lustre-loader
-          image: mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:v0.7.0-azurelinux3
+          image: mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:latest-azurelinux3
           imagePullPolicy: Always
           restartPolicy: Always
           securityContext:
@@ -120,7 +121,7 @@ spec:
             - name: LUSTRE_VERSION
               value: "2.17.0"
             - name: CLIENT_SHA_SUFFIX
-              value: "24-gf517bc4"
+              value: "28-gc7c975e"
           volumeMounts:
             - mountPath: /dev
               name: host-dev
@@ -215,7 +216,7 @@ spec:
               drop:
                 - ALL
         - name: azurelustre
-          image: mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:v0.7.0-azurelinux3
+          image: mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:latest-azurelinux3
           imagePullPolicy: Always
           args:
             - "--drivername=azurelustre.csi.azure.com"
@@ -273,7 +274,7 @@ spec:
             - name: LUSTRE_VERSION
               value: "2.17.0"
             - name: CLIENT_SHA_SUFFIX
-              value: "24-gf517bc4"
+              value: "28-gc7c975e"
             - name: KUBE_NODE_NAME
               valueFrom:
                 fieldRef:
@@ -282,6 +283,9 @@ spec:
           securityContext:
             privileged: true
           volumeMounts:
+            - mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              name: kube-api-access
+              readOnly: true
             - mountPath: /csi
               name: socket-dir
             - mountPath: /var/lib/kubelet/
@@ -310,6 +314,24 @@ spec:
               cpu: 10m
               memory: 20Mi
       volumes:
+        - name: kube-api-access
+          projected:
+            defaultMode: 0644
+            sources:
+              - serviceAccountToken:
+                  expirationSeconds: 3600
+                  path: token
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        apiVersion: v1
+                        fieldPath: metadata.namespace
         - hostPath:
             path: /var/lib/kubelet/plugins/azurelustre.csi.azure.com
             type: DirectoryOrCreate

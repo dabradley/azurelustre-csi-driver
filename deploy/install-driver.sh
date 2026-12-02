@@ -15,13 +15,32 @@
 # limitations under the License.
 set -euo pipefail
 
+readonly stable_release="v0.7.0"
+readonly upstream="https://raw.githubusercontent.com/kubernetes-sigs/azurelustre-csi-driver"
 CONFIGMAP_NAME="csi-azurelustre-entrypoint"
 
+# Namespace the driver is installed into. Defaults to kube-system to preserve
+# historical behavior. Override (e.g. NAMESPACE=azurelustre-system) to install
+# into a dedicated namespace; the manifests' hardcoded namespace is rewritten at
+# apply time and the namespace is created if it does not already exist.
+NAMESPACE="${NAMESPACE:-kube-system}"
+
+# Apply a manifest, rewriting its `namespace: kube-system` references to the
+# configured NAMESPACE. Handles both local file paths and remote URLs.
+function apply_manifest {
+  local src="$1"
+  if [[ "${src}" == http* ]]; then
+    curl -fsSL "${src}"
+  else
+    cat "${src}"
+  fi | sed "s/namespace: kube-system/namespace: ${NAMESPACE}/g" | kubectl apply -f -
+}
+
 function usage {
-    echo "Usage: $0 [--custom-entrypoint <file>] [branch|local|url]"
+    echo "Usage: $0 [--custom-entrypoint <file>] [tag|branch|local|url]"
     echo
-    echo "branch: The branch from which to install the Azure Lustre CSI Driver to install. Default is 'main'."
-    echo "local: Deploy out of local filesystem."
+    echo "Omit the ref or pass 'main' to install the default release (${stable_release})."
+    echo "Pass a tag to install a specific release. You can also pass a branch name or source URL."
     echo
     echo "Options:"
     echo "  --custom-entrypoint <file>  Use a custom entrypoint script via ConfigMap instead of the"
@@ -29,10 +48,9 @@ function usage {
     echo "                              containers. Without this flag, the built-in entrypoint is used."
     echo
     echo "Example:"
-    echo "$0 # install from remote main"
-    echo "$0 main # install from remote branch or reference"
-    echo "$0 local # install from locally checked out branch"
-    echo "$0 https://raw.githubusercontent.com/csmuell/azurelustre-csi-driver/main # install from given remote repository/branch"
+    echo "$0 # install ${stable_release} (default)"
+    echo "$0 ${stable_release} # install a specific release"
+    echo "$0 local # use manifests from the current checkout"
     echo "$0 --custom-entrypoint ./my-entrypoint.sh local # install with custom entrypoint"
     exit 1
 }
@@ -63,50 +81,119 @@ if [[ "$#" -gt 1 ]]; then
   usage
 fi
 
-branch="main"
-repo="https://raw.githubusercontent.com/kubernetes-sigs/azurelustre-csi-driver/${branch}/deploy"
+ref="${1:-${stable_release}}"
+if [[ "${ref}" == main ]]; then
+  ref="${stable_release}"
+fi
 
-if [[ "$#" -eq 1 ]]; then
-  case "$1" in
+if [[ -n "${custom_entrypoint}" && ! -f "${custom_entrypoint}" ]]; then
+  echo "Error: Custom entrypoint file not found: ${custom_entrypoint}" >&2
+  exit 1
+fi
+
+release_source=""
+case "${ref}" in
     local)
       repo="$(git rev-parse --show-toplevel)/deploy"
       ;;
     http*)
-      repo="${1}/deploy"
+      repo="${ref%/}/deploy"
       ;;
     *)
-      branch="${1}"
-      repo="https://raw.githubusercontent.com/kubernetes-sigs/azurelustre-csi-driver/${branch}/deploy"
+      if [[ "${ref}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[[:alnum:].-]+)?$ ]]; then
+        release_source="${upstream}/refs/tags/${ref}"
+        repo="${release_source}/deploy"
+      else
+        repo="${upstream}/${ref}/deploy"
+      fi
       ;;
-  esac
-fi
+esac
 
 verify="${repo}/install-driver.sh"
-if ! [[ -f "${verify}" ]]; then
-  if ! curl -L -Is --fail "${verify}" > /dev/null; then
-    echo "Unknown repository: ${repo} ${verify} does not exist."
-    usage
+if [[ -n "${release_source}" ]]; then
+  # Installers through v0.7.x hardcode kube-system.
+  if [[ "${ref}" == v0.[0-7].* && "${NAMESPACE}" != kube-system ]]; then
+    echo "Error: ${ref} does not support a custom namespace with the manifest installer. Use Helm for that release." >&2
+    exit 1
   fi
+  release_dir="$(mktemp -d)"
+  trap 'rm -f -- "${release_dir}/install-driver.sh"; rmdir -- "${release_dir}"' EXIT
+  if ! curl -fsSL --max-time 60 --output "${release_dir}/install-driver.sh" "${verify}" ||
+     [[ ! -s "${release_dir}/install-driver.sh" ]]; then
+    echo "Error: Could not download the installer for release ${ref} from ${verify}." >&2
+    exit 1
+  fi
+elif [[ "${ref}" == local ]]; then
+  if [[ ! -f "${verify}" ]]; then
+    echo "Error: Expected a regular installer file at ${verify}." >&2
+    exit 1
+  fi
+elif ! curl -fsSLI --max-time 60 "${verify}" > /dev/null; then
+  echo "Error: Could not verify the installer at ${verify}." >&2
+  exit 1
 fi
 
 echo
-echo "Installing Azure Lustre CSI Driver branch: ${branch}, repo: ${repo} ..."
+echo "Installing Azure Lustre CSI Driver from ${ref} (${repo}) ..."
+echo "Target namespace: ${NAMESPACE}"
+
+# CSIDriver is cluster-scoped and has no install namespace. Check workloads too,
+# including node-only/partial installs and older releases without standard labels.
+# Do not suppress discovery errors: an unreadable cluster is not an empty cluster.
+existing_driver="$(kubectl get csidrivers.storage.k8s.io azurelustre.csi.azure.com \
+  --ignore-not-found -o name)"
+existing_ns=""
+for selector in \
+  "app.kubernetes.io/name=azurelustre-csi-driver" \
+  "app.kubernetes.io/part-of=azurelustre-csi-driver" \
+  "app in (csi-azurelustre-controller,csi-azurelustre-node)"; do
+  namespaces="$(kubectl get deployments.apps,daemonsets.apps,pods --all-namespaces \
+    -l "${selector}" -o jsonpath='{range .items[*]}{.metadata.namespace}{"\n"}{end}')"
+  existing_ns+="${namespaces}"$'\n'
+done
+existing_ns="$(printf '%s' "${existing_ns}" | sort -u | sed '/^$/d')"
+other_ns="$(printf '%s\n' "${existing_ns}" | grep -Fvx -- "${NAMESPACE}" || true)"
+if [[ -n "${other_ns}" ]]; then
+  echo "Error: Azure Lustre CSI driver already installed in namespace(s): ${other_ns//$'\n'/ }" >&2
+  echo "Uninstall it first (NAMESPACE=<ns> ./deploy/uninstall-driver.sh) or set" >&2
+  echo "NAMESPACE to that namespace to upgrade in place. Concurrent installs in" >&2
+  echo "multiple namespaces are not supported (cluster-scoped CSIDriver/RBAC are shared)." >&2
+  exit 1
+fi
+if [[ -n "${existing_driver}" && -z "${existing_ns}" ]]; then
+  echo "Error: CSIDriver azurelustre.csi.azure.com exists, but its install namespace cannot be determined." >&2
+  echo "Inspect the existing install and remove any leftovers with uninstall-driver.sh before installing." >&2
+  exit 1
+fi
+
+if [[ -n "${release_source}" ]]; then
+  release_args=()
+  if [[ -n "${custom_entrypoint}" ]]; then
+    release_args+=(--custom-entrypoint "${custom_entrypoint}")
+  fi
+  # The explicit tagged URL makes the downloaded script use its own manifests
+  # without resolving the default or dispatching to itself again.
+  bash "${release_dir}/install-driver.sh" "${release_args[@]}" "${release_source}"
+  exit
+fi
+
+# Ensure the target namespace exists (kube-system always does; a custom
+# namespace may not). Idempotent via server-side apply of a dry-run manifest.
+if [[ "${NAMESPACE}" != "kube-system" ]]; then
+  kubectl create namespace "${NAMESPACE}" --dry-run=client -o yaml | kubectl apply -f -
+fi
 
 # Handle custom entrypoint ConfigMap
 configmap_changed="false"
 if [[ -n "${custom_entrypoint}" ]]; then
-  if [[ ! -f "${custom_entrypoint}" ]]; then
-    echo "Error: Custom entrypoint file not found: ${custom_entrypoint}"
-    exit 1
-  fi
   echo "Creating ConfigMap '${CONFIGMAP_NAME}' from custom entrypoint: ${custom_entrypoint}"
   kubectl create configmap "${CONFIGMAP_NAME}" \
     --from-file=entrypoint.sh="${custom_entrypoint}" \
-    -n kube-system --dry-run=client -o yaml | kubectl apply -f - | grep -q "configured\|created" && configmap_changed="true"
+    -n "${NAMESPACE}" --dry-run=client -o yaml | kubectl apply -f - | grep -q "configured\|created" && configmap_changed="true"
 else
   # Clean up any previously created custom entrypoint ConfigMap
-  if kubectl get configmap "${CONFIGMAP_NAME}" -n kube-system &>/dev/null; then
-    kubectl delete configmap "${CONFIGMAP_NAME}" -n kube-system
+  if kubectl get configmap "${CONFIGMAP_NAME}" -n "${NAMESPACE}" &>/dev/null; then
+    kubectl delete configmap "${CONFIGMAP_NAME}" -n "${NAMESPACE}"
     configmap_changed="true"
   fi
 fi
@@ -117,8 +204,8 @@ fi
 #     existing controller fails ("field is immutable"). Delete and recreate it.
 #   - the old monolithic node DaemonSet (now per-flavor csi-azurelustre-node-<flavor>)
 #   - the un-prefixed RBAC role/binding (now fullname-prefixed csi-azurelustre-*)
-kubectl delete -n kube-system deployment csi-azurelustre-controller --ignore-not-found
-kubectl delete -n kube-system daemonset csi-azurelustre-node --ignore-not-found
+kubectl delete -n "${NAMESPACE}" deployment csi-azurelustre-controller --ignore-not-found
+kubectl delete -n "${NAMESPACE}" daemonset csi-azurelustre-node --ignore-not-found
 kubectl delete clusterrolebinding azurelustre-csi-provisioner-binding --ignore-not-found
 kubectl delete clusterrole azurelustre-external-provisioner-role --ignore-not-found
 # Remove legacy secret RBAC (renamed without the -secret suffix after v0.4.0) so
@@ -128,27 +215,27 @@ kubectl delete clusterrolebinding csi-azurelustre-controller-secret-binding --ig
 kubectl delete clusterrole csi-azurelustre-node-secret-role --ignore-not-found
 kubectl delete clusterrolebinding csi-azurelustre-node-secret-binding --ignore-not-found
 
-kubectl apply -f "${repo}/rbac-csi-azurelustre-controller.yaml"
-kubectl apply -f "${repo}/rbac-csi-azurelustre-node.yaml"
-kubectl apply -f "${repo}/csi-azurelustre-driver.yaml"
-kubectl apply -f "${repo}/csi-azurelustre-controller.yaml"
-kubectl apply -f "${repo}/pdb-csi-azurelustre-controller.yaml"
-kubectl apply -f "${repo}/csi-azurelustre-node-jammy.yaml"
-kubectl apply -f "${repo}/csi-azurelustre-node-noble.yaml"
-kubectl apply -f "${repo}/csi-azurelustre-node-azurelinux3.yaml"
+apply_manifest "${repo}/rbac-csi-azurelustre-controller.yaml"
+apply_manifest "${repo}/rbac-csi-azurelustre-node.yaml"
+apply_manifest "${repo}/csi-azurelustre-driver.yaml"
+apply_manifest "${repo}/csi-azurelustre-controller.yaml"
+apply_manifest "${repo}/pdb-csi-azurelustre-controller.yaml"
+apply_manifest "${repo}/csi-azurelustre-node-jammy.yaml"
+apply_manifest "${repo}/csi-azurelustre-node-noble.yaml"
+apply_manifest "${repo}/csi-azurelustre-node-azurelinux3.yaml"
 
 # Restart node DaemonSet pods only if the ConfigMap state changed.
 # The custom entrypoint ConfigMap is only mounted into node DaemonSets,
 # not the controller, so only node pods need restarting.
 if [[ "${configmap_changed}" == "true" ]]; then
   echo "Custom entrypoint configuration changed, restarting node pods..."
-  kubectl rollout restart daemonset csi-azurelustre-node-jammy -n kube-system
-  kubectl rollout restart daemonset csi-azurelustre-node-noble -n kube-system
-  kubectl rollout restart daemonset csi-azurelustre-node-azurelinux3 -n kube-system
+  kubectl rollout restart daemonset csi-azurelustre-node-jammy -n "${NAMESPACE}"
+  kubectl rollout restart daemonset csi-azurelustre-node-noble -n "${NAMESPACE}"
+  kubectl rollout restart daemonset csi-azurelustre-node-azurelinux3 -n "${NAMESPACE}"
 fi
 
-kubectl rollout status deployment csi-azurelustre-controller -nkube-system --timeout=300s
-kubectl rollout status daemonset csi-azurelustre-node-jammy -nkube-system --timeout=1800s
-kubectl rollout status daemonset csi-azurelustre-node-noble -nkube-system --timeout=1800s
-kubectl rollout status daemonset csi-azurelustre-node-azurelinux3 -nkube-system --timeout=1800s
+kubectl rollout status deployment csi-azurelustre-controller -n "${NAMESPACE}" --timeout=300s
+kubectl rollout status daemonset csi-azurelustre-node-jammy -n "${NAMESPACE}" --timeout=1800s
+kubectl rollout status daemonset csi-azurelustre-node-noble -n "${NAMESPACE}" --timeout=1800s
+kubectl rollout status daemonset csi-azurelustre-node-azurelinux3 -n "${NAMESPACE}" --timeout=1800s
 echo 'Azure Lustre CSI driver installed successfully.'

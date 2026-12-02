@@ -50,6 +50,8 @@ if [[ "${1:-} ${2:-}" == "get persistentvolumes" ]]; then
     exit "${KUBECTL_GET_EXIT}"
   fi
   printf '%s' "${KUBECTL_PV_OUTPUT:-}"
+elif [[ "${1:-} ${2:-} ${3:-}" == "delete -f -" ]]; then
+  cat >/dev/null
 fi
 EOF
 chmod +x "${STUB_DIR}/kubectl"
@@ -217,6 +219,13 @@ run_uninstall_case "allow: no matching PVs" "" 0 0 0 1 "Uninstalled Azure Lustre
 run_uninstall_case "block: matching PVs" $'pv-a\npv-b\n' 0 0 1 0 "pv-a"
 run_uninstall_case "block: API failure" "" 1 0 1 0 "could not list PersistentVolumes"
 run_uninstall_case "allow: explicit force" "" 1 1 0 1 "--force skips the PersistentVolume safety check"
+
+# The maintained uninstaller does not need adjacent deploy manifests.
+UNINSTALL_DIR="${WORK_DIR}/deploy"
+mkdir -p "${UNINSTALL_DIR}"
+cp "${UNINSTALL_SCRIPT}" "${UNINSTALL_DIR}/"
+UNINSTALL_SCRIPT="${UNINSTALL_DIR}/uninstall-driver.sh"
+run_uninstall_case "allow: standalone uninstaller without manifests" "" 0 0 0 1 "Uninstalled Azure Lustre CSI driver successfully."
 
 echo
 if [[ "${FAILURES}" -ne 0 ]]; then
