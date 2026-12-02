@@ -1,240 +1,240 @@
 # Upgrade the Azure Lustre CSI driver on AKS
 
-Read the target release's migration instructions before changing the driver.
-Use the method that owns the existing installation, with the same namespace
-and CSI driver name:
+Starting with release 1.0.0, **leave your workloads, PersistentVolumeClaims
+(PVCs), and PersistentVolumes (PVs) in place** for a compatible minor or patch
+update within the same major version. Use the method that installed the driver:
+[AKS extension](#aks-managed-extension), [Helm](#direct-helm-installation), or
+[manifests](#manifest-installation). Keep the same namespace and CSI driver name.
 
-- **Manifest installation:** follow [Upgrade in place](./install-csi-driver.md#install-with-kubectl).
-- **Bare Helm:** follow [Upgrade](../charts/README.md#upgrade).
-- **AKS extension:** use the [extension update modes](../charts/README.md#aks-extension-update-modes).
-  Do not upgrade an extension-managed installation with Helm.
+If you are moving **from 0.x to 1.x**, do not use an in-place update. Follow
+the [clean migration procedure](#migrate-from-0x-to-1x) instead. For updates
+within 0.x, follow the instructions for those releases; v0.7.0 and earlier
+do not replace a client automatically when a node becomes idle.
 
 ## What happens to mounts?
 
-**Compatible releases:** When both versions support idle client upgrades
-(after v0.7.0), the node pods roll normally. A busy node keeps serving
-existing **and new** mounts with its loaded Lustre client. If the replacement
-kernel package is missing but the userspace tools install and the resident
-client is healthy, keep workloads running: the loader retries the package
-without blocking mounts. It switches when it observes the target is prepared
-and the client is idle after the last unmount and local cleanup. A cold node with no loaded client still
-needs the kernel package to mount. A permanent mount can keep the old build
-running indefinitely.
-For an urgent fix, [check the reason on each node](./csi-debug.md#check-loaded-client-versions)
-first. Moving workloads can help a node waiting for the last mount; it cannot
-make a missing package available.
-A completed rollout is not proof the fix is active.
+The **CSI driver** runs in Kubernetes pods. The **Lustre client** that serves
+file I/O runs in each worker's Linux kernel. Updating the pods and changing
+the kernel module are separate steps.
 
-**Incompatible mount state:** At startup the loader checks
-`/run/azurelustre-csi/mount-state-generation`. This number identifies which
-driver can use **and clean up** the live mounts; it is not the Lustre build or
-chart version. A matching generation allows a busy node to start normally.
-If the generation is missing or different, the loader must first confirm the
-client is idle. Otherwise the new node driver and registrar do not start,
-even if the loaded kernel module is exactly the requested build. Existing I/O
-is left alone. Check the `lustre-loader` log for `Lustre node startup blocked`.
-Leave the stamp intact and use the original node driver to finish unmounting.
-This also applies the first time a node moves from an unstamped release.
+- **During the rollout:** Kubernetes replaces node pods whose template changed.
+  By default, up to 10% can be unavailable per OS-specific DaemonSet; this
+  is not a cluster-wide limit.
+  Existing application mounts keep working. A pod that needs a new mount may
+  wait or report `FailedMount` while its node plugin is restarting. Kubelet
+  retries the same pod after the driver registers; you do not need to recreate it.
+- **If the client build is unchanged:** There is no new kernel build to
+  activate and no need to drain or reboot nodes.
+- **If the release targets a different compatible build:** A busy worker keeps
+  using its healthy, loaded client for both existing and new mounts. Once the
+  replacement package is ready, the loader switches automatically after the
+  last Lustre mount on that worker is gone and local cleanup has finished.
+  A read-only archive mounted around the clock can keep that worker on the
+  old build indefinitely. Other workers update independently.
 
-On an idle node the loader records the new generation under the client lock
-and verifies the requested module and LNet before allowing mounts. The stamp
-survives pod replacement but, with the default host path, not node reboot.
-`activation-incomplete` has a separate purpose: it protects fresh mounts
-during a switch after the node driver has started.
+A completed rollout means the driver pods have updated, **not** that every
+worker is running a kernel fix. For a time-sensitive fix,
+[verify the loaded build on each worker](#verify-an-upgrade).
 
-An in-place **0.x to 1.x** upgrade is not supported. Stop new provisioning and
-workloads, and let the **old** driver finish unpublishing before a clean driver
-uninstall and reinstall. Follow the [safe teardown procedure](../charts/README.md#safe-teardown-procedure):
-if data must survive, record the filesystem mappings and verify `Retain` on
-the relevant PVs **before** deleting any claims. [Reattach retained filesystems](./static-provisioning.md#option-2-use-pv)
-after reinstall. Do not bypass the uninstall guard. It protects volume
-objects; it does not inspect node mounts.
+## Choose the release
 
-**Starting with 1.0.0**, use the same installation method for updates. A
-compatible patch or minor can be applied directly, including across skipped
-releases. Helm and the extension chart compare the installed `CSIDriver`'s
-`helm.sh/chart` label with the target **chart** version, not the image tag.
-If the `CSIDriver` was deleted, a compatible upgrade or extension reconciliation
-recreates it using the chart version and driver name from the release's controller
-Deployment. If neither object identifies the installation, the upgrade stops.
-The manifest installer compares the installed and target **manifest** release
-labels. Neither replaces the controller Deployment during an ordinary upgrade.
+Compare the installed and target **extension versions** (AKS), **chart versions**
+(Helm), or **manifest releases** (install script). Do not use the driver image
+tag or Lustre module version to decide whether you can upgrade in place.
+Choose a published target for your installation; example version numbers below
+do not indicate release availability.
 
-A different major in either direction, an unidentifiable existing release,
-or a switch between development snapshots and published releases stops the
-upgrade before the driver is changed. Follow the migration instructions for
-the release pair; not every major change requires a clean reinstall.
-Use `--dry-run=server` for a Helm upgrade preview that can inspect the live
-installation. Applying raw manifests skips the installer check; `helm rollback`
-replays stored manifests without running the target chart's check. Older
-installers and charts cannot enforce the new rule retroactively.
+| Installed and target releases | What to do |
+| --- | --- |
+| Compatible patches or minors in the same major, starting with 1.0.0 | Upgrade directly with the existing installation method below. You may skip intermediate compatible releases. |
+| 0.x to 1.x | Schedule a maintenance window for a [clean driver migration](#migrate-from-0x-to-1x). |
+| Any other change of major | Follow the migration instructions for that specific release pair. A major change requires explicit action, but not every major change requires reinstalling. If there is no supported procedure, stop before changing the driver. |
+| Unknown installed release, or a development snapshot and a published release | Identify the existing installation first. The chart and manifest installer reject an unidentified release or a snapshot-to-release crossing in either direction. Do not edit version labels to bypass the check. |
 
-**Rollback:** Reverting the release does not immediately downgrade a busy
-node's kernel module. Roll back in place only if the previous driver and its
-userspace can serve **and clean up** the state already on the nodes. If just
-one worker has a stranded mount, leave the healthy workers alone. A legacy
-driver neither checks nor updates the generation. Do not let it create new
-mounts during recovery and then rely on an earlier stamp to identify them.
+If the `CSIDriver` was deleted, a compatible Helm upgrade or AKS extension
+reconciliation recreates it automatically. The chart checks the installed
+chart version and CSI driver name on the release's controller Deployment.
+Without that evidence it stops rather than treating the upgrade as a fresh install.
+
+## AKS-managed extension
+
+Azure owns the installation if this cluster has a `microsoft.azuremanagedlustre`
+extension instance. **Use `az k8s-extension`, not `helm upgrade`**, even if
+you can see the underlying Helm release. List the instances on the intended
+cluster and find the extension type, instance name, installed version, and
+update policy:
+
+```bash
+az k8s-extension list --subscription '<subscription>' --resource-group '<resource-group>' \
+  --cluster-type managedClusters --cluster-name '<cluster>' \
+  --query '[].{Instance:name,Type:extensionType,Installed:currentVersion,State:provisioningState,Mode:autoUpgradeMode,LegacyAuto:autoUpgradeMinorVersion,Train:releaseTrain}' -o table
+```
+
+The release train (normally `stable`) selects **which releases Azure offers**.
+The update mode selects **which of those releases Azure may install**:
+
+| Mode | Example for an instance running 1.2.3 |
+| --- | --- |
+| `compatible` (default) | Azure may install a patch or minor in 1.x, including 1.3.0. No manual update is needed. |
+| `patch` | Azure may install 1.2.4, but not 1.3.0. |
+| `none` | Azure installs no update automatically. You choose an exact published extension version. |
+
+No mode automatically moves the instance to a new major. The AKS cluster and
+node-image upgrade channels do not set this policy. To see what you can install:
+
+```bash
+az k8s-extension extension-types list-versions-by-cluster --extension-type microsoft.azuremanagedlustre \
+  --subscription '<subscription>' --resource-group '<resource-group>' \
+  --cluster-type managedClusters --cluster-name '<cluster>' --release-train '<release-train>'
+```
+
+To install a specific compatible version and keep it pinned:
+
+```bash
+az k8s-extension update --subscription '<subscription>' --resource-group '<resource-group>' \
+  --cluster-type managedClusters --cluster-name '<cluster>' --name '<extension-instance>' \
+  --auto-upgrade-mode none --version '<published-extension-version>'
+```
+
+To enable automatic updates instead, set the policy without passing a version:
+
+```bash
+az k8s-extension update --subscription '<subscription>' --resource-group '<resource-group>' \
+  --cluster-type managedClusters --cluster-name '<cluster>' --name '<extension-instance>' \
+  --auto-upgrade-mode compatible
+```
+
+Use `patch` instead of `compatible` for patch-only updates.
+Older CLI versions offer only `--auto-upgrade-minor-version`: `true` means
+`compatible`, `false` means `none`, and neither selects patch-only updates.
+Do not combine the two flags. See the [Azure CLI reference](https://learn.microsoft.com/cli/azure/k8s-extension#az-k8s-extension-update).
+Rerun the list command after the update. When Azure reports `Succeeded` and
+the intended **installed** version, [verify the nodes](#verify-an-upgrade).
+
+## Direct Helm installation
+
+Use this path only if you installed the release with Helm yourself. In the
+intended Kubernetes context, `helm list -A` shows the installed release name,
+namespace, and chart version. Select an exact, compatible target from the
+[published chart versions](../charts/README.md#released-chart-versions). Preserve
+your installation settings, especially the [CSI driver identity](./driver-parameters.md#driver-identity)
+used by existing PVs. Apply your reviewed values file; omit the `--values`
+line if the installation uses chart defaults.
+
+```bash
+helm upgrade '<existing-release-name>' \
+  oci://mcr.microsoft.com/microsoft.azuremanagedlustre/azurelustre-csi-driver \
+  --namespace '<existing-namespace>' --version '<target-chart-version>' \
+  --values '<installation-values.yaml>' \
+  --wait
+```
+
+For a connected preview, add `--dry-run=server`; a local render cannot inspect
+the installed release. Check the resulting chart version with `helm list` in
+the release namespace, then [verify the nodes](#verify-an-upgrade).
+
+## Manifest installation
+
+Use the install script only for a driver originally installed from manifests.
+Confirm your `kubectl` context and inspect the installed manifest version:
+
+```bash
+kubectl get csidriver azurelustre.csi.azure.com \
+  -o 'jsonpath={.metadata.labels.app\.kubernetes\.io/version}{"\n"}'
+```
+
+From a checkout of the **target release**, use its installer and the **original
+namespace**. If the installation uses a custom entrypoint, pass
+`--custom-entrypoint <file>` before `local` to keep it; omitting the option
+selects the built-in entrypoint.
+
+```bash
+NAMESPACE='<existing-namespace>' ./deploy/install-driver.sh local
+```
+
+The script checks the installed release, applies the manifests and waits for
+the rollout. Applying raw YAML skips the version check. Do not use the script
+or `kubectl edit` to update a Helm or extension installation.
+
+## Verify an upgrade
+
+1. **Verify the driver rollout.** In the installation namespace, check that the
+   node DaemonSets have finished rolling out and their desired workers are
+   ready. Keep existing applications running. A fresh pod using a known Lustre
+   volume should mount it and perform I/O after its driver registers.
+
+   ```bash
+   kubectl rollout status daemonset -n '<driver-namespace>' -l app=csi-azurelustre-node --timeout=10m
+   ```
+
+2. **Verify the kernel fix separately.** Use the [per-node client check](./csi-debug.md#check-loaded-client-versions).
+   Compare **loaded** with the target build for that worker's OS in the intended
+   release. A healthy older client is normal after a compatible rollout. To
+   declare a fix active everywhere, account for **every worker expected to serve
+   Lustre**. A missing worker, an old driver pod reporting its own target, or
+   an `unknown` result is not evidence that the fix is active.
+
+### Read the client status
+
+| Per-node status | What it means and what to do |
+| --- | --- |
+| `current`, with the expected target | The target client is loaded. Check pod readiness and application I/O separately. |
+| `waiting-for-idle` | The replacement is ready. For an ordinary update, let workloads finish naturally. For an urgent fix, move or stop Lustre consumers on **that worker**, prevent new consumers there, and wait for local cleanup. Confirm `current` before resuming them. |
+| `target-not-prepared` | The replacement modules are not ready. Check the `lustre-loader` logs and package availability for the node's running kernel. The loader retries; draining cannot supply a missing package. |
+| `ready-to-activate` | The target is prepared and the node was idle when checked. Let the loader run its next check; a new mount may have arrived in the meantime. |
+| `changing` or `awaiting-verification` | The loader is changing the stack or verifying the target. Kubelet retries new mounts. Check again; if this persists, inspect the loader logs for module or LNet errors. |
+| `activation-incomplete` | An interrupted or failed switch has not finished. The loader retries the target, not the old package. Fix the reported load or health-check error; do not clear the marker or force an unload. |
+| `generation-mismatch(recorded/required)` | The loader has not established that this driver can take over the node's mounts. See [blocked startup and stranded mounts](#recover-a-stranded-mount-on-one-node). |
+| `usage-unknown` or `unknown` | The check could not establish client use or read the node's status. Check the worker, plugin pod, logs, and your diagnostic permissions. Do not drain a node based on this result. |
+
+**Missing packages:** A node with a healthy compatible module can serve mounts
+while the loader retries a missing kernel package, provided the userspace tools
+are installed. A node with **no** module loaded, including after a reboot or
+an idle unload, needs the kernel package before it can mount. If the userspace
+installation itself fails, restore package access; moving workloads will not
+repair the installation.
+
+## Migrate from 0.x to 1.x
+
+This transition requires a **clean uninstall and reinstall of the driver**,
+not deletion of a filesystem you intend to keep.
+
+1. Stop new provisioning. Coordinate workload shutdown and let the **old
+   driver** finish unmounts and pending volume operations before removing it.
+2. Inventory every affected PVC, PV and backing filesystem. For data you want
+   to keep, save the mapping and verify `Retain` on the **existing PV before
+   deleting its PVC**. Deleting a dynamically provisioned claim with a `Delete`
+   policy can delete the Azure filesystem and its data. A retained filesystem
+   remains billable.
+3. Follow the [safe teardown procedure](../charts/README.md#safe-teardown-procedure)
+   for the installation owner, including the [extension-specific precautions](../charts/README.md#azure-managed-extensions)
+   if Azure manages it. Do not bypass the uninstall guard. It checks for PVs;
+   it does not confirm that nodes have finished unmounting.
+4. Install the target release, [reattach retained filesystems](./static-provisioning.md#option-2-use-pv),
+   and verify mounts and I/O before restarting applications.
+
+## Rollback
+
+Reverting a driver release does **not** instantly revert the modules already
+loaded on workers. Some may still use the old build; others may have switched.
+Roll back in place only when the release guidance confirms the previous driver
+and its userspace tools can both use and unmount the client and mount layouts
+now present. Use the original installation method. Do not rely on
+`helm rollback` to validate compatibility: it replays stored manifests without
+the target chart's upgrade check. Older charts and installers cannot enforce
+new checks retroactively. If the release pair is not qualified, keep the
+working driver available for cleanup and follow its migration guidance.
 
 ## Recover a stranded mount on one node
 
-Use this runbook when an application has stopped but its kubelet mount target
-remains, and the node driver that created it has been removed. **Do not use it
-for a healthy node still serving a compatible client.** First try normal cleanup: if the original
-driver is still serving, or the new release explicitly supports cleaning up
-that layout, let kubelet retry `NodeUnpublishVolume`. Do not replace a working
-cleanup endpoint.
+If the loader cannot confirm that the new driver understands the existing
+mounts, it must establish that the client is idle. `Lustre node startup
+blocked` means it could not do so. Even if the module version matches, the
+new node driver and registrar do not start. Existing I/O is left alone. Check
+the loader logs and let the original driver finish any unmounts; do not
+delete the node's generation file.
 
-The procedure below was tested on **Ubuntu 24.04 (amd64)** with a **direct
-mount created by v0.7.0**, Lustre `2.17.0_24_gf517bc4`, and the idle-upgrade
-driver targeting `2.17.0_28_gc7c975e`. It restores just the original **node
-plugin** long enough for kubelet to unpublish; it does not roll back the
-release or require a manual host unmount. It has not been qualified for
-staged volumes, other source releases or OS flavors, or an incompatible 1.x
-layout.
-
-### 1. Identify and isolate the affected workload
-
-- Record the node, its original scheduling state, affected workload pod UIDs,
-  exact kubelet publish targets, PVC/PV mappings and the driver version that
-  created them. Keep the PVCs, PVs and backing filesystem. A loaded module
-  version alone does not identify which driver created a mount.
-- Coordinate with the application owner to checkpoint and stop or move the
-  consumers. Cordon the affected node and pause anything that could request a
-  new mount there, including pinned pods and DaemonSets. Cordon alone does
-  not prevent all new mounts. A pod already terminating needs no second delete.
-- Proceed only if **all** outstanding cleanup on this node belongs to the
-  same known old layout. The old driver name, host socket paths, kubelet
-  root, original settings, service account and permissions must still match.
-  The old packages must be available for the running kernel. If you cannot
-  establish this, keep the node cordoned and contact support.
-
-### 2. Prepare the recovery pod
-
-Use a private working directory and one Bash session. Set `CTX`, `NS`,
-`NODE`, `CURRENT_DS` (the current Noble DaemonSet name), `RELEASE` (the old
-Helm release name), and `OLD_VALUES` (the absolute path to the saved values).
-Use an empty values file only if you know the defaults were used. Set `FILTER`
-to the absolute path of the [v0.7.0 Noble renderer](./examples/render-v070-noble-recovery.jq).
-The example assumes the default CSI identity and no custom entrypoint. For a
-different installation use only a recovery procedure qualified for it.
-
-```bash
-set -euo pipefail
-: "${CTX:?}" "${NS:?}" "${NODE:?}" "${CURRENT_DS:?}" "${RELEASE:?}" "${OLD_VALUES:?}" "${FILTER:?}"
-k() { kubectl --context "$CTX" "$@"; }
-DRIVER=azurelustre.csi.azure.com
-KEY=azurelustre.csi.azure.com/recovery
-HOLD="recovery-$(date -u +%s)"
-REC="amlfs-$HOLD"
-HOST=$(k get node "$NODE" -o json | jq -er --arg key "$KEY" '
-  select(.status.nodeInfo.architecture == "amd64" and
-    .metadata.labels["kubernetes.azure.com/os-sku-effective"] == "Ubuntu2404" and
-    all(.spec.taints[]?; .key != $key)) | .metadata.labels["kubernetes.io/hostname"]')
-KVER=$(k version -o json | jq -er '.serverVersion.gitVersion | ltrimstr("v")')
-helm pull oci://mcr.microsoft.com/microsoft.azuremanagedlustre/azurelustre-csi-driver \
-  --version 0.7.0 2>&1 | tee chart-pull.log
-grep -Fx 'Digest: sha256:fd8445f43f5dc18011d833c4d862ffd8f35617f5c4b950209655434aeb9a752b' chart-pull.log
-helm template "$RELEASE" ./azurelustre-csi-driver-0.7.0.tgz -n "$NS" \
-  --kube-version "$KVER" -f "$OLD_VALUES" --show-only templates/node-daemonset-noble.yaml |
-  k create --dry-run=client -n "$NS" -f - -o json |
-  jq -e --arg host "$HOST" --arg ns "$NS" --arg pod "$REC" --arg hold "$HOLD" \
-    -f "$FILTER" > recovery-pod.json
-k create --dry-run=server -f recovery-pod.json -o name
-```
-
-Inspect the manifest before continuing. Its driver name and package settings
-must match the mount you identified in step 1. It must create **one pod** on the
-intended worker using the original CSI name and endpoint, not a second
-installation. The renderer pins both plugin containers to the tested image
-digest. It does not create RBAC, controller or storage objects. If admission
-rejects the pod, do not disable policy. Keep `HOLD` and `REC` for the whole
-recovery, including after an interruption.
-
-### 3. Give the old node plugin exclusive use of the socket
-
-Confirm that the taint key is unused, that the normal DaemonSet does **not**
-tolerate the proposed taint (including wildcard tolerations), and that no
-other installation manages the socket. Pause competing deployment changes.
-Use `NoSchedule`, **not** `NoExecute`; the aim is to prevent a replacement CSI
-pod without evicting other pods.
-
-```bash
-k -n "$NS" get ds "$CURRENT_DS" -o json | jq -e --arg key "$KEY" --arg hold "$HOLD" '
-  def matches_hold:
-    ((.effect // "") == "" or .effect == "NoSchedule") and
-    (if .operator == "Exists" then ((.key // "") == "" or .key == $key)
-     else .key == $key and .value == $hold end);
-  all(.spec.template.spec.tolerations[]?; matches_hold | not)'
-k cordon "$NODE"
-k taint node "$NODE" "$KEY=$HOLD:NoSchedule"
-k -n "$NS" get pods --field-selector "spec.nodeName=$NODE" -o wide
-```
-
-If a **non-serving or incompatible** node pod is still present, set
-`AFFECTED_CSI_POD` to its name. Delete only that pod with normal grace, after
-checking its node and DaemonSet owner. Skip this block if it is already gone.
-
-```bash
-DS_UID=$(k -n "$NS" get ds "$CURRENT_DS" -o jsonpath='{.metadata.uid}')
-POD_UID=$(k -n "$NS" get pod "$AFFECTED_CSI_POD" -o json |
-  jq -er --arg n "$NODE" --arg d "$DS_UID" \
-    'select(.spec.nodeName==$n and any(.metadata.ownerReferences[]?; .uid==$d and .controller==true)) | .metadata.uid')
-jq -n --arg uid "$POD_UID" '{apiVersion:"v1",kind:"DeleteOptions",preconditions:{uid:$uid}}' |
-  k delete --raw "/api/v1/namespaces/$NS/pods/$AFFECTED_CSI_POD" -f - >/dev/null
-k -n "$NS" wait --for=delete "pod/$AFFECTED_CSI_POD" --timeout=3m
-```
-
-Before creating the recovery pod, verify **both** that no competing node
-plugin remains on this worker and that its registration is gone. An API
-error is not proof of absence. Do not proceed until these checks succeed:
-
-```bash
-k -n "$NS" get pods -l app=csi-azurelustre-node --field-selector "spec.nodeName=$NODE" -o json |
-  jq -e '.items | length == 0'
-k get csinode "$NODE" -o json | jq -e --arg d "$DRIVER" 'all(.spec.drivers[]?; .name != $d)'
-k create -f recovery-pod.json
-k -n "$NS" wait --for=condition=Ready "pod/$REC" --timeout=7m
-k get csinode "$NODE" -o json | jq -e --arg d "$DRIVER" 'any(.spec.drivers[]?; .name == $d)'
-```
-
-### 4. Verify unpublish, then restore the normal driver
-
-The recovery pod runs the full old node plugin; **keep new workloads off
-this node**. Let kubelet retry the original unpublish. For **each** affected
-target, find a successful unpublish in the recovery driver's logs and verify
-the target was removed. Then verify that local Lustre cleanup has finished:
-
-```bash
-: "${PUBLISH_TARGET:?Set to the exact absolute kubelet publish target recorded for the affected pod UID}"
-k -n "$NS" logs "$REC" -c azurelustre |
-  grep -F 'NodeUnpublishVolume: unmount volume' | grep -F -- "$PUBLISH_TARGET " | grep -F 'successfully'
-k -n "$NS" exec "$REC" -c azurelustre -- test ! -e "$PUBLISH_TARGET"
-k -n "$NS" exec "$REC" -c lustre-loader -- sh -ec \
-  'test "$(cat /sys/module/lustre/refcnt)" = 0 && devices=$(timeout 5 lctl dl) && test -z "$devices"'
-```
-
-Only after all checks pass, remove the recovery pod. Wait for deregistration,
-then remove only the taint added above. Leave the node cordoned.
-
-```bash
-k -n "$NS" delete pod "$REC" --wait=true --timeout=3m
-k get csinode "$NODE" -o json | jq -e --arg d "$DRIVER" 'all(.spec.drivers[]?; .name != $d)'
-k get node "$NODE" -o json | jq -e --arg key "$KEY" --arg v "$HOLD" \
-  'any(.spec.taints[]?; .key == $key and .value == $v and .effect == "NoSchedule")'
-k taint node "$NODE" "$KEY:NoSchedule-"
-k -n "$NS" get pods -l app=csi-azurelustre-node --field-selector "spec.nodeName=$NODE" -o wide
-```
-
-Wait for the normal node pod on **this worker** to be Ready and registered
-under the original CSI name. Verify the [loaded client matches the target](./csi-debug.md#check-loaded-client-versions).
-Use a fresh pod pinned to this worker to write to a test volume or scratch
-directory, and read the data from another mount. While cordoned, the test
-pod needs a `node.kubernetes.io/unschedulable:NoSchedule` toleration. Uncordon
-only if the node was originally schedulable and the checks pass; then resume
-the workload.
-
-**If cleanup does not complete**, leave the node cordoned and contact support
-with the pod/PV identities, exact target paths, versions, events and node
-driver logs. Do not force-delete pods, remove PVs/PVCs or finalizers, manually
-unload the module, or use a debug pod to force-unmount or erase kubelet paths.
+If the workload has stopped, the target is still mounted, **and** the original
+driver is no longer available to kubelet, see [recover a stranded mount](./recover-stranded-mount.md).
+Check the runbook's supported OS and source release before using it. Leave
+healthy workers alone; a client merely waiting for idle does not need recovery.

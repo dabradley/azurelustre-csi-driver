@@ -1,6 +1,7 @@
 # Install Azure Lustre CSI driver on a kubernetes cluster
 
-This document explains how to install Azure Lustre CSI driver on a kubernetes cluster.
+Use this guide for a new installation. To change the version of an existing
+driver, follow [Upgrade the Azure Lustre CSI driver on AKS](./upgrade-csi-driver.md).
 
 ## Install a released version
 
@@ -22,24 +23,10 @@ helm install azurelustre --wait \
   --version "${CHART_VERSION}"
 ```
 
-To upgrade:
-
-> [!IMPORTANT]
-> Upgrades from v0.7.0 or earlier do not have idle-client replacement; follow
-> the release's migration instructions. For compatible releases that both
-> support it, workloads may stay mounted and the loader updates each client
-> when idle. See the [upgrade and recovery guide](./upgrade-csi-driver.md),
-> including how to verify that an urgent fix is actually loaded. This behavior
-> applies to the matching extension chart and images as well. If installed as an AKS
-> extension, see [extension update modes and major-version migration](../charts/README.md#aks-extension-update-modes).
-
-```shell
-CHART_VERSION=0.7.0
-helm upgrade azurelustre --wait \
-  oci://mcr.microsoft.com/microsoft.azuremanagedlustre/azurelustre-csi-driver \
-  --namespace kube-system \
-  --version "${CHART_VERSION}"
-```
+For an existing release you installed with Helm, use the [direct Helm
+procedure](./upgrade-csi-driver.md#direct-helm-installation). For an
+[AKS-managed extension](./upgrade-csi-driver.md#aks-managed-extension),
+update the Azure extension instance instead; do not upgrade its chart yourself.
 
 Before uninstalling, follow the [safe teardown
 procedure](../charts/README.md#safe-teardown-procedure): stop consumers and
@@ -137,18 +124,9 @@ For the full list of configurable values, version history, and advanced Helm usa
 > - If you use workload identity, the federated credential subject must match the
 >   namespace — see [workload-identity.md](./workload-identity.md).
 
-- Upgrade in place:
-
-    Follow the same [compatibility and migration guidance](./upgrade-csi-driver.md#what-happens-to-mounts)
-    as Helm. With matching manifests and images, the loader replaces an idle
-    client without unmounting workloads or requiring a node restart.
-
-    Starting with 1.0.0, run `install-driver.sh` from the target release
-    with `local`, against the same cluster and namespace. A compatible update
-    applies the controller and node workloads in place. If the installed and
-    target majors differ or the installed release cannot be identified, the
-    script stops before changing resources. Use Helm or the extension, not
-    this script, to update a chart-managed installation.
+- **Upgrade an existing manifest installation:** [Check the release pair](./upgrade-csi-driver.md#choose-the-release),
+  then follow the [manifest upgrade procedure](./upgrade-csi-driver.md#manifest-installation).
+  Do not uninstall to perform a compatible update.
 
   - Uninstall:
 
@@ -265,16 +243,14 @@ Kubernetes then restarts it with backoff.
 
 | Container | Kind | Responsibility | Health checks |
 | --------- | ---- | -------------- | ------------- |
-| `lustre-loader` | native sidecar (init container with `restartPolicy: Always`) | Installs the full Lustre client metapackage, loads the kernel modules into the shared host kernel, configures LNet, then runs an LNet-config reconcile loop for the life of the pod. | `startupProbe` + `readinessProbe`: `/app/readinessProbe.sh` (full LNet health — NIDs, self-ping, interfaces). `livenessProbe`: `/app/entrypoint.sh --loader-live` (LNet present or module replacement progressing). |
+| `lustre-loader` | native sidecar (init container with `restartPolicy: Always`) | Installs the client packages, manages the host kernel modules and LNet, and activates a prepared compatible update when the client becomes idle. | `startupProbe` + `readinessProbe`: `/app/readinessProbe.sh` checks mount compatibility, activation state and LNet health. `livenessProbe`: `/app/entrypoint.sh --loader-live` checks for LNet or progress during module replacement. |
 | `azurelustre` | driver | Installs the userspace Lustre tools, then serves the CSI gRPC API. | `startupProbe`: `/healthz` HTTP on port 29763 (holds off the liveness check while the utils install runs). `readinessProbe`: `test -S /csi/csi.sock` (driver socket is serving). `livenessProbe`: `/healthz` HTTP on port 29763. |
 | `liveness-probe` | sidecar | Exposes the driver's `/healthz` endpoint to the kubelet. | — |
 | `node-driver-registrar` | sidecar | Registers the driver socket with the kubelet. | `startupProbe` + `livenessProbe`: `/healthz` HTTP on port 29764 (registration socket responds; not confirmation of completed kubelet registration). |
 
-Only `lustre-loader` and `azurelustre` mount the node's client state directory
-at `/run/azurelustre-csi`. Their lock, mount-state generation and unfinished-upgrade
-marker survive pod replacement on the same node. By default, the next node
-reboot clears them along with the kernel state they describe. They do not belong beside the
-[CSI socket](https://github.com/container-storage-interface/spec/blob/v1.12.0/spec.md#filesystem).
+The loader and driver share node-local state so that replacing a pod does not
+interrupt a working mount. See [driver and kernel client upgrades](./csi-dev.md#driver-and-kernel-client-upgrades)
+for how they coordinate a module switch.
 
 The pod's overall `Ready` condition is the AND of every container's readiness,
 including the `lustre-loader` sidecar (a native sidecar's `readinessProbe`

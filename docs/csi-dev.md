@@ -124,6 +124,29 @@ filesystem's counters, not a directory traversal or per-PVC quota measurement.
 Keep used space based on free blocks, not blocks available to users, so reserved
 blocks are not counted as used.
 
+### Driver and kernel client upgrades
+
+The [operator guide](./upgrade-csi-driver.md) describes the supported workload
+behavior. Three checks protect different things:
+
+- **Before rollout**, the chart compares the installed `CSIDriver`'s
+  `helm.sh/chart` label with the target chart version. The manifest installer
+  compares the installed and target manifest version labels. This is the release
+  boundary; neither the driver image tag nor the loaded module decides it.
+- **Before serving CSI calls**, the loader checks the node's `mount-state-generation`.
+  This identifies which driver can use and clean up mounts on the current boot,
+  not which Lustre build is loaded. If the generation is different or missing,
+  the loader must establish that the client is idle before claiming it and
+  verifying the target. Otherwise the driver and registrar stay stopped.
+- **During a module switch**, the loader changes the idle stack under a node-local
+  lock. The `activation-incomplete` marker keeps fresh mounts out until the
+  target stack passes verification; it does not prevent unmounts after the
+  exclusive lock is released. The state survives pod replacement, not a node
+  reboot with the default runtime directory.
+
+For when to bump the generation and which old-client/new-driver combinations
+to test, see [release qualification](../RELEASE.md#choose-the-chart-and-extension-version).
+
 ### Kubernetes dependencies
 
 [Module verification](../hack/verify-gomod.sh), run by `make verify`, rejects

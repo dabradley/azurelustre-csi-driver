@@ -41,84 +41,20 @@ The chart uses the unreleased `latest` image by default.
 
 ## Upgrade
 
-Starting at 1.0.0, use `helm upgrade` for compatible releases within the
-same **chart major**, including skipped minor versions. A live upgrade to
-another major stops before changing the driver; follow that release's migration
-instructions rather than forcing the update. **0.x to 1.x requires a clean
-driver reinstall**; see the [operator upgrade guide](../docs/upgrade-csi-driver.md).
-If a node is already stranded after a migration, use the
-[single-node recovery runbook](../docs/upgrade-csi-driver.md#recover-a-stranded-mount-on-one-node)
-rather than rolling back healthy nodes.
-
-An in-place upgrade preserves existing PVCs and PVs and does not run the
-pre-delete hook. Do not remove volume objects merely to upgrade the driver.
-For manifest installations, follow the [upgrade-in-place
-instructions](../docs/install-csi-driver.md#install-with-kubectl) instead of
-uninstall/reinstall.
-
-Keep `csidriver.name` equal to the existing driver/PV identity during an upgrade.
-The chart now supplies it to the controller and nodes as well as Kubernetes
-objects and the uninstall guard. If an older installation used explicit
-`--drivername` arguments, align the chart setting with that existing identity;
-matching arguments remain valid, but conflicting arguments fail rendering.
-See [Driver Identity](../docs/driver-parameters.md#driver-identity). Changing
-the name is not a volume-preserving migration.
-
-    CHART_VERSION=0.7.0
-    helm upgrade azurelustre --wait \
-      oci://mcr.microsoft.com/microsoft.azuremanagedlustre/azurelustre-csi-driver \
-      --namespace kube-system \
-      --version "${CHART_VERSION}"
-
-Or from local chart:
-
-    helm upgrade azurelustre ./charts/latest/azurelustre-csi-driver --namespace kube-system
-
-After the rollout, [check which client is loaded on each node](../docs/csi-debug.md#check-loaded-client-versions).
+If you installed this chart directly with Helm, follow the
+[direct Helm upgrade procedure](../docs/upgrade-csi-driver.md#direct-helm-installation).
+For a supported in-place update, keep the existing release name, namespace,
+CSI driver identity, PVCs and PVs. A **0.x to 1.x** transition is different:
+plan a [clean migration](../docs/upgrade-csi-driver.md#migrate-from-0x-to-1x).
 
 ### AKS extension update modes
 
-Set `--auto-upgrade-mode` on `az k8s-extension create` or change it on an
-existing `microsoft.azuremanagedlustre` instance with `update`. For example,
-if the installed **extension** is `1.2.3` (illustrative versions):
-
-| Mode | What Azure may install automatically |
-| --- | --- |
-| `none` | Nothing, not even patches. Use `--version` with `none` to select an exact published version. |
-| `patch` | Patches in `1.2.x`, such as `1.2.4`; not `1.3.0`. |
-| `compatible` (default) | Compatible minor and patch releases in `1.x`, such as `1.3.0`; not `2.0.0`. |
-
-None of these modes opts an installed standard extension into a new major.
-The release train (normally `stable`) determines which published releases
-are offered, not whether a major boundary can be crossed. These are **extension**
-settings, not the AKS cluster or node-image auto-upgrade channel. They do not
-apply to a bare Helm or manifest installation.
-
-Set `RG`, `CLUSTER`, and `EXTENSION` to the resource group, AKS cluster, and
-installed extension **instance name**. In Bash:
-
-    instance=(--resource-group "$RG" --cluster-name "$CLUSTER" --cluster-type managedClusters --name "$EXTENSION")
-    az k8s-extension show "${instance[@]}" \
-      --query '{installed:currentVersion,pinned:version,mode:autoUpgradeMode,legacy:autoUpgradeMinorVersion,train:releaseTrain}'
-
-    # Follow patches only. Use compatible instead to follow minors and patches.
-    az k8s-extension update "${instance[@]}" --auto-upgrade-mode patch
-
-To select a new major, read its migration instructions first; an in-place
-update may not be supported. When it is, set `TARGET_VERSION` to the exact
-published version and explicitly request it:
-
-    az k8s-extension update "${instance[@]}" --auto-upgrade-mode none --version "$TARGET_VERSION"
-    # After successful migration, optionally resume automatic updates on the new major.
-    az k8s-extension update "${instance[@]}" --auto-upgrade-mode compatible
-
-Older CLI versions expose only `--auto-upgrade-minor-version`: `true` means
-`compatible`; `false` means `none`. That Boolean cannot select patch-only
-updates. Do not combine the two flags. See the [extension update API](https://learn.microsoft.com/rest/api/kubernetesconfiguration/extensions/extensions/update#autoupgrademode),
-[CLI reference](https://learn.microsoft.com/cli/azure/k8s-extension#az-k8s-extension-update),
-and [guidance on major upgrades](https://learn.microsoft.com/azure/azure-arc/kubernetes/extensions#upgrade-an-extension-instance).
-Azure reports the installed extension version; use the [node client check](../docs/csi-debug.md#check-loaded-client-versions)
-to see which kernel module is actually serving mounts.
+If AKS installed the chart as `microsoft.azuremanagedlustre`, manage the
+**extension instance** through Azure, not Helm. See [AKS-managed extension
+updates](../docs/upgrade-csi-driver.md#aks-managed-extension) to check the
+installed version, choose automatic patches or minor updates, or pin a release.
+Neither an extension update nor a successful `helm upgrade --wait` proves that
+a busy worker has [activated the new Lustre client](../docs/upgrade-csi-driver.md#verify-an-upgrade).
 
 ## Uninstall
 
@@ -184,9 +120,9 @@ For an in-place upgrade that preserves PVCs/PVs, use [Upgrade](#upgrade) instead
        helm uninstall "${RELEASE}" -n "${NAMESPACE}" --wait --timeout 6m
 
    Keep the timeout longer than the hook Job deadline (default five minutes).
-   For a manifest installation, run `./deploy/uninstall-driver.sh` from the
-   matching checkout; it targets the default driver in `kube-system`, not the
-   variables above. For an [Azure-managed extension](#azure-managed-extensions),
+   For a manifest installation, run `NAMESPACE='<existing-namespace>' ./deploy/uninstall-driver.sh`
+   from the matching checkout. The script targets the default CSI driver identity.
+   For an [Azure-managed extension](#azure-managed-extensions),
    use the extension deletion path instead.
 
 5. **Verify removal.** For direct Helm:

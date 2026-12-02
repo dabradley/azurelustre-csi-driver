@@ -79,9 +79,10 @@ the old module still loaded. Verify ongoing I/O and a new mount and unmount
 while the old client is busy. Withhold the replacement kernel package but not
 the userspace tools: a compatible node pod must restart and serve a fresh
 mount. Restore the package and verify activation and fresh I/O after the node
-becomes idle. Validate reverse skew if promising an in-place rollback. If
-compatibility is unknown, do not
-promote as compatible.
+becomes idle. Before promising an in-place rollback, test the previous
+driver and userspace against a module already activated by the new release.
+If compatibility is unknown, do not promote the release as compatible.
+
 For a major migration, verify that an auto-updating instance on the old major
 stays there until the operator explicitly selects the new major. Test that
 opt-in migration before promotion. The chart and manifest installer refuse
@@ -90,14 +91,16 @@ implement and test that path in the affected installers rather than disabling
 the check. An immutable Kubernetes field alone does not require a major: if
 a release needs an object replaced, handle that specific transition without
 replacing objects on every upgrade. Qualify the
-[single-node recovery procedure](docs/upgrade-csi-driver.md#recover-a-stranded-mount-on-one-node)
+[single-node recovery procedure](docs/recover-stranded-mount.md)
 for the old mount layouts and OS flavors you intend to support. Its v0.7.0
 Noble chart and image pins identify the driver that created the mount; do
 not advance them as release defaults.
 
-See [AKS extension update modes](charts/README.md#aks-extension-update-modes)
-for how users select an update policy. Release trains control availability;
-they are not a substitute for choosing the correct major.
+See the [developer guide](docs/csi-dev.md#driver-and-kernel-client-upgrades)
+for the install-time and node-level checks, and the
+[operator guide](docs/upgrade-csi-driver.md#aks-managed-extension) for how
+users select an AKS extension update policy. Release trains control
+availability; they are not a substitute for choosing the correct major.
 
 ## Branch and documentation model
 

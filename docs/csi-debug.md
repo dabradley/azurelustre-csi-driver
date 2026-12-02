@@ -108,7 +108,7 @@ Look for:
 
 - `Loading the LNet.` — modules being loaded on a fresh pod
 - `LNet is loaded skip the load` — modules already resident (e.g. after a sidecar restart)
-- `Running Lustre kernel module version <v> matches the installed client.` — the loaded modules are the version this pod installed
+- `Running Lustre kernel module version <v> matches the target.` — the loaded client version matches the one requested by this pod
 - `WARNING: Lustre update pending` — the loaded and requested builds differ; see [Check loaded client versions](#check-loaded-client-versions).
 - `Activated and verified Lustre client` — the loader finished switching to the reported build
 - `LNet tcp network missing interfaces; reconfiguring.` / `Adding interface: eth0` — the reconcile loop repairing config drift
@@ -319,40 +319,57 @@ generation or on abrupt node loss, the loader may not be able to clean up.
 
 ### Check loaded client versions
 
-After the DaemonSets finish rolling out, compare each node pod's configured
-target with the module actually running in the host kernel. Use the driver's
-installation namespace. A node without a running node pod has unknown status;
-while a rollout is in progress, an old pod still reports its own target.
-The CSI `Probe` RPC establishes that the driver is responding; it does not
-verify that the kernel client is ready for new mounts or matches the target.
+After the rollout, compare the build **loaded in each worker's kernel** with
+the target for its OS in the intended release. During rollout, an old pod can
+legitimately report `current` for its *old* target. A CSI `Probe` response
+only tells you the driver is responding.
 
-```sh
-ns=kube-system  # Set this to the driver installation namespace.
-printf 'NODE\tREADY\tLOADED\tTARGET\tSTATUS\n'
-kubectl get pods -n "$ns" -l app=csi-azurelustre-node \
-  -o 'custom-columns=NODE:.spec.nodeName,POD:.metadata.name,READY:.status.conditions[?(@.type=="Ready")].status' --no-headers |
-while read -r node pod ready; do
-  printf '%s\t%s\t' "$node" "$ready"
-  # Older images do not recognize --client-status. Never run their entrypoint as a diagnostic.
-  kubectl exec -n "$ns" "$pod" -c lustre-loader -- sh -ec '
-    grep -q "^function report_client_status()" /app/entrypoint.sh
-    exec /app/entrypoint.sh --client-status
-  ' || printf 'unknown\tunknown\tunknown\n'
-done
+This read-only Bash example uses `kubectl` and `jq`. Set the actual driver
+namespace and select the workers expected to serve Lustre. The default selector
+includes all Linux nodes; exclude intentionally unsupported pools when assessing
+coverage. Start with **nodes**, not pods, so a missing plugin is visible.
+
+```bash
+(
+  set -euo pipefail
+  ns='<driver-namespace>'
+  selector='kubernetes.io/os=linux'
+  nodes=$(kubectl get nodes -l "$selector" -o name)
+  [[ -n "$nodes" ]] || { echo 'No workers matched; check the context and selector.' >&2; exit 1; }
+  printf 'NODE\tREADY\tLOADED\tTARGET\tSTATUS\n'
+  while IFS= read -r resource; do
+    node=${resource#node/}
+    row=$(kubectl get pods -n "$ns" -l app=csi-azurelustre-node \
+      --field-selector "spec.nodeName=$node" -o json |
+      jq -r '[.items[] | select(.metadata.deletionTimestamp == null)] |
+        if length == 1 then .[0] |
+          [.metadata.name, ([.status.conditions[]? | select(.type == "Ready") | .status][0] // "Unknown")] | @tsv
+        else empty end')
+    if [[ -z "$row" ]]; then
+      printf '%s\t-\t-\t-\tunknown (expected one node pod)\n' "$node"
+      continue
+    fi
+    read -r pod ready <<< "$row"
+    printf '%s\t%s\t' "$node" "$ready"
+    # Never invoke an older entrypoint that does not recognize the status command.
+    kubectl exec -n "$ns" "$pod" -c lustre-loader -- sh -ec '
+      grep -q "^function report_client_status()" /app/entrypoint.sh
+      exec /app/entrypoint.sh --client-status
+    ' || printf 'unknown\tunknown\tunknown\n'
+  done <<< "$nodes"
+)
 ```
 
-The columns describe the running pod and its local kernel, not service health
-across the cluster. `current` means the complete target is loaded; check
-`READY` separately. For any other status:
+For example, both pods below are ready, but only `worker-a` is running build 28:
 
-| Status | What to do |
-| --- | --- |
-| `target-not-prepared` | The replacement modules aren't ready in this loader. Keep healthy workloads running. Check loader installation logs and package availability for this kernel; moving pods won't fix a missing package. |
-| `waiting-for-idle` | The replacement is prepared. A kernel reference or local client device still exists. Do nothing for an ordinary update. For an urgent fix, relocate consumers on this node and wait for local cleanup. |
-| `ready-to-activate` | The target is prepared and the client was idle when checked. Let the loader run its next check; a new mount may arrive first. |
-| `changing`, `activation-incomplete`, `awaiting-verification` | The loader holds the lock for a change, has not finished activation, or has loaded the target but has not finished verification. Retry the check and consult the loader logs if it persists. Do not remove the marker. |
-| `generation-mismatch(recorded/required)` | This loader has not claimed the node. If the startup log says the client is busy or cannot be proven idle, keep the old driver available for cleanup and follow the [recovery procedure](./upgrade-csi-driver.md). Do not edit the stamp. |
-| `usage-unknown`, `unknown` | Could not safely establish client use or obtain a status snapshot. Check the node pod, image version, and loader logs; this is not a reason to drain it. |
+```text
+NODE      READY  LOADED              TARGET              STATUS
+worker-a  True   2.17.0_28_gc7c975e  2.17.0_28_gc7c975e  current
+worker-b  True   2.17.0_24_gf517bc4  2.17.0_28_gc7c975e  waiting-for-idle
+```
+
+`worker-b` can still serve mounts. See [Read the client status](./upgrade-csi-driver.md#read-the-client-status)
+for when to let it finish naturally and when to take action.
 
 **Switch in progress: a pod requesting a mount may have to wait.** The loader
 starts replacing a running client only after the last mount and local Lustre
@@ -369,7 +386,7 @@ package. Do not remove the marker by hand.
 
 If a workload has stopped but its old publish target is still mounted and
 no compatible node driver is available to clean it up, see
-[Recover a stranded mount on one node](./upgrade-csi-driver.md#recover-a-stranded-mount-on-one-node).
+[Recover a stranded mount on one node](./recover-stranded-mount.md).
 
 ### Watch probe events in real time
 
@@ -471,18 +488,9 @@ kubectl get events -n kube-system --field-selector involvedObject.kind=DaemonSet
 
 2. **If upgrading from driver version < v0.4.0:**
 
-   For a manifest installation, use the [in-place upgrade
-   procedure](./install-csi-driver.md#install-with-kubectl), not uninstall/reinstall.
-   Stop workloads and wait for unmounts as described in the [upgrade
-   precautions](../charts/README.md#upgrade), but keep existing PVCs and PVs.
-   For a Helm installation, use `helm upgrade` instead of the script below.
-
-   ```sh
-   # From a checkout of the intended driver version; preserves PVCs and PVs
-   ./deploy/install-driver.sh local
-   ```
-
-   Versions prior to v0.4.0 used a single DaemonSet without OS-specific targeting, which conflicts with the new distribution-specific architecture.
+   Older installations used one DaemonSet rather than one per OS. Check
+   [both the installed and target releases](./upgrade-csi-driver.md#choose-the-release)
+   before changing the installation; a 0.x to 1.x transition is not an in-place update.
 
 3. **For unsupported OS versions:**
 
@@ -563,18 +571,9 @@ kubectl describe pod -n kube-system <duplicate-pod-name> | grep -A10 "Node-Selec
 
 4. **If upgrading from driver version < v0.4.0:**
 
-   For a manifest installation, use the [in-place upgrade
-   procedure](./install-csi-driver.md#install-with-kubectl), not uninstall/reinstall.
-   Stop workloads and wait for unmounts as described in the [upgrade
-   precautions](../charts/README.md#upgrade), but keep existing PVCs and PVs.
-   For a Helm installation, use `helm upgrade` instead of the script below.
-
-   ```sh
-   # From a checkout of the intended driver version; preserves PVCs and PVs
-   ./deploy/install-driver.sh local
-   ```
-
-   Versions prior to v0.4.0 used a single DaemonSet without OS-specific targeting, which can result in multiple pods on the same node when upgrading.
+   Check whether the original single DaemonSet still exists alongside the
+   OS-specific sets. Do not install another copy of the driver to resolve
+   overlap; follow the [migration guidance for the release pair](./upgrade-csi-driver.md#choose-the-release).
 
 5. **Prevent future occurrences:**
 
@@ -657,108 +656,23 @@ kubectl debug node/<node-name> -it --image=mcr.microsoft.com/cbl-mariner/busybox
 
 ### Inconsistent Driver Versions Across Nodes
 
-**Symptoms:**
+First distinguish **driver images** from **loaded kernel clients**. Old and
+new driver pods can coexist on different workers during a rolling update.
+The default budget is 10% unavailable **per OS-specific DaemonSet**. Check
+the rollout and the image selected for each node in the installation namespace:
 
-- Different CSI driver versions running on different nodes
-- Inconsistent behavior across the cluster
-- Some volumes mount successfully while others fail with different errors
-- Version mismatch warnings in logs
-
-**Check driver versions:**
-
-```sh
-# Check image versions across all CSI driver pods
-kubectl get pods -n kube-system -l app=csi-azurelustre-node -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.nodeName}{"\t"}{.spec.containers[?(@.name=="azurelustre")].image}{"\n"}{end}' | column -t
-
-# Check DaemonSet specifications
-kubectl get ds -n kube-system csi-azurelustre-node-jammy -o jsonpath='{.spec.template.spec.containers[?(@.name=="azurelustre")].image}'
-kubectl get ds -n kube-system csi-azurelustre-node-noble -o jsonpath='{.spec.template.spec.containers[?(@.name=="azurelustre")].image}'
-kubectl get ds -n kube-system csi-azurelustre-node-azurelinux3 -o jsonpath='{.spec.template.spec.containers[?(@.name=="azurelustre")].image}'
+```bash
+kubectl rollout status daemonset -n '<driver-namespace>' -l app=csi-azurelustre-node --timeout=10m
+kubectl get pods -n '<driver-namespace>' -l app=csi-azurelustre-node \
+  -o 'custom-columns=NODE:.spec.nodeName,POD:.metadata.name,IMAGE:.spec.containers[?(@.name=="azurelustre")].image'
 ```
 
-**Possible Causes:**
-
-- DaemonSet update in progress (rolling update)
-- Different image tags configured for jammy, noble, or azurelinux3 DaemonSets
-- Failed DaemonSet updates leaving some pods on old versions
-- Manual pod restarts using different images
-
-**Debugging Steps:**
-
-```sh
-# Check DaemonSet rollout status
-kubectl rollout status ds/csi-azurelustre-node-jammy -n kube-system
-kubectl rollout status ds/csi-azurelustre-node-noble -n kube-system
-kubectl rollout status ds/csi-azurelustre-node-azurelinux3 -n kube-system
-
-# Check for stuck rollouts
-kubectl get ds -n kube-system -l app=csi-azurelustre-node -o wide
-
-# Review DaemonSet update history
-kubectl rollout history ds/csi-azurelustre-node-jammy -n kube-system
-kubectl rollout history ds/csi-azurelustre-node-noble -n kube-system
-kubectl rollout history ds/csi-azurelustre-node-azurelinux3 -n kube-system
-
-# Check pod ages to identify old pods
-kubectl get pods -n kube-system -l app=csi-azurelustre-node -o custom-columns='NAME:.metadata.name,AGE:.metadata.creationTimestamp,IMAGE:.spec.containers[?(@.name=="azurelustre")].image'
-```
-
-**Resolution:**
-
-1. **Complete ongoing rollout:**
-
-   ```sh
-   # Wait for rollout to complete
-   kubectl rollout status ds/csi-azurelustre-node-jammy -n kube-system --timeout=10m
-   kubectl rollout status ds/csi-azurelustre-node-noble -n kube-system --timeout=10m
-   kubectl rollout status ds/csi-azurelustre-node-azurelinux3 -n kube-system --timeout=10m
-   ```
-
-2. **Force pod recreation if stuck:**
-
-   ```sh
-   # Delete stuck pods to trigger recreation with new image
-   kubectl delete pod -n kube-system <stuck-pod-name>
-   ```
-
-3. **Align image versions:**
-
-   Ensure all three DaemonSets use the same base version (only differing by OS suffix):
-   - Jammy: `v0.7.0-jammy`
-   - Noble: `v0.7.0-noble`
-   - Azure Linux 3: `v0.7.0-azurelinux3`
-
-   All three should share the same version number (`v0.7.0` in this example).
-
-4. **If upgrading from driver version < v0.4.0:**
-
-   For a manifest installation, use the [in-place upgrade
-   procedure](./install-csi-driver.md#install-with-kubectl), not uninstall/reinstall.
-   Stop workloads and wait for unmounts as described in the [upgrade
-   precautions](../charts/README.md#upgrade), but keep existing PVCs and PVs.
-   For a Helm installation, use `helm upgrade` instead of the script below.
-
-   ```sh
-   # From a checkout of the intended driver version; preserves PVCs and PVs
-   ./deploy/install-driver.sh local
-   ```
-
-   Versions prior to v0.4.0 used a single DaemonSet which can cause version inconsistencies when mixing with the new OS-specific DaemonSets.
-
-5. **Verify update strategy:**
-
-   ```sh
-   # Check maxUnavailable setting
-   kubectl get ds -n kube-system csi-azurelustre-node-jammy -o jsonpath='{.spec.updateStrategy}'
-   ```
-
-   Should be:
-
-   ```yaml
-   rollingUpdate:
-     maxUnavailable: 10%
-   type: RollingUpdate
-   ```
+If a DaemonSet does not converge, inspect the affected pod's events and
+`lustre-loader` logs before restarting anything. If all pods have the intended
+OS-specific images but a client build still differs, use the
+[loaded-client check](#check-loaded-client-versions). A busy node keeping an
+older compatible client is expected; recreating its CSI pod does not release
+an application's mount.
 
 ---
 
@@ -1257,6 +1171,9 @@ Expected log output should show taint removal activity when the driver becomes r
 
 ## Get Azure Lustre Driver Version
 
+This reports the **CSI binary**, not the Lustre client serving mounts. To
+verify a client update, use [Check loaded client versions](#check-loaded-client-versions).
+
 ```sh
 kubectl exec -it csi-azurelustre-node-9ds7f -n kube-system -c azurelustre -- /bin/bash -c "./azurelustreplugin --version"
 ```
@@ -1284,22 +1201,11 @@ chmod +x ./azurelustre_log.sh
 
 ---
 
-## Quickly Update Driver Deployment
+## Update the driver deployment
 
-**Update controller deployment:**
-
-```sh
-kubectl edit deployment csi-azurelustre-controller -n kube-system
-```
-
-**Update DaemonSet deployment:**
-
-```sh
-# Node DaemonSets are per-OS-flavor; edit the one for the affected node OS
-kubectl edit ds csi-azurelustre-node-jammy -n kube-system
-kubectl edit ds csi-azurelustre-node-noble -n kube-system
-kubectl edit ds csi-azurelustre-node-azurelinux3 -n kube-system
-```
+Use the [upgrade procedure for the existing installation](./upgrade-csi-driver.md).
+Editing an individual Deployment or DaemonSet does not update its owning
+release and can leave the driver image, kernel client target, and chart out of sync.
 
 ### Verification Commands
 
@@ -1388,16 +1294,10 @@ az amlfs check-amlfs-subnet  --sku AMLFS-Durable-Premium-40 --storage-capacity 4
 
 5. **Repair the Driver Installation**
 
-   Do not uninstall merely to restart the driver; use an appropriate rollout
-   restart or in-place upgrade to preserve existing PVCs and PVs. Follow the
-   [upgrade precautions](../charts/README.md#upgrade), including stopping consumers
-   and waiting for unmounts before replacing node plugins. For Helm, use
-   `helm upgrade`. For a manifest installation, use the installer from a checkout
-   of the intended driver version:
-
-   ```bash
-   ./deploy/install-driver.sh local
-   ```
+   Do not uninstall merely to restart the driver. If a version change is needed,
+   [choose the upgrade path](./upgrade-csi-driver.md#choose-the-release) for
+   both releases and use the existing installation method. Keep workloads
+   and PVCs/PVs in place for a compatible update.
 
    If the goal really is driver removal rather than repair, follow the
    [safe teardown procedure](../charts/README.md#safe-teardown-procedure) instead.
