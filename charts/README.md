@@ -41,8 +41,11 @@ The chart uses the unreleased `latest` image by default.
 
 ## Upgrade
 
-Use an in-place upgrade only between compatible releases. **0.x to 1.x requires
-a clean driver reinstall**; see the [operator upgrade guide](../docs/upgrade-csi-driver.md).
+Starting at 1.0.0, use `helm upgrade` for compatible releases within the
+same **chart major**, including skipped minor versions. A live upgrade to
+another major stops before changing the driver; follow that release's migration
+instructions rather than forcing the update. **0.x to 1.x requires a clean
+driver reinstall**; see the [operator upgrade guide](../docs/upgrade-csi-driver.md).
 If a node is already stranded after a migration, use the
 [single-node recovery runbook](../docs/upgrade-csi-driver.md#recover-a-stranded-mount-on-one-node)
 rather than rolling back healthy nodes.

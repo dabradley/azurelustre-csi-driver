@@ -50,14 +50,24 @@ the relevant PVs **before** deleting any claims. [Reattach retained filesystems]
 after reinstall. Do not bypass the uninstall guard. It protects volume
 objects; it does not inspect node mounts.
 
-For a published 1.x or later destination, the manifest installer checks
-the target manifest and existing driver version before modifying resources.
-Helm checks the installed `CSIDriver` chart label during live rendering,
-including on the extension's chart path. An existing 0.x or unidentifiable
-installation is refused. Unreleased `latest` manifests and the `0.0.0`
-development chart are not published 1.x targets. Offline rendering, direct
-manifest application and `helm rollback` do not provide this release check.
-Only node images that implement the startup guard can enforce it.
+**Starting with 1.0.0**, use the same installation method for updates. A
+compatible patch or minor can be applied directly, including across skipped
+releases. Helm and the extension chart compare the installed `CSIDriver`'s
+`helm.sh/chart` label with the target **chart** version, not the image tag.
+If the `CSIDriver` was deleted, a compatible upgrade or extension reconciliation
+recreates it using the chart version and driver name from the release's controller
+Deployment. If neither object identifies the installation, the upgrade stops.
+The manifest installer compares the installed and target **manifest** release
+labels. Neither replaces the controller Deployment during an ordinary upgrade.
+
+A different major in either direction, an unidentifiable existing release,
+or a switch between development snapshots and published releases stops the
+upgrade before the driver is changed. Follow the migration instructions for
+the release pair; not every major change requires a clean reinstall.
+Use `--dry-run=server` for a Helm upgrade preview that can inspect the live
+installation. Applying raw manifests skips the installer check; `helm rollback`
+replays stored manifests without running the target chart's check. Older
+installers and charts cannot enforce the new rule retroactively.
 
 **Rollback:** Reverting the release does not immediately downgrade a busy
 node's kernel module. Roll back in place only if the previous driver and its

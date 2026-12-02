@@ -84,7 +84,12 @@ compatibility is unknown, do not
 promote as compatible.
 For a major migration, verify that an auto-updating instance on the old major
 stays there until the operator explicitly selects the new major. Test that
-opt-in migration before promotion. Qualify the
+opt-in migration before promotion. The chart and manifest installer refuse
+in-place major changes by default. If a release supports a specific crossing,
+implement and test that path in the affected installers rather than disabling
+the check. An immutable Kubernetes field alone does not require a major: if
+a release needs an object replaced, handle that specific transition without
+replacing objects on every upgrade. Qualify the
 [single-node recovery procedure](docs/upgrade-csi-driver.md#recover-a-stranded-mount-on-one-node)
 for the old mount layouts and OS flavors you intend to support. Its v0.7.0
 Noble chart and image pins identify the driver that created the mount; do

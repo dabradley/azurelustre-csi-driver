@@ -656,29 +656,61 @@ check_helm_lint() {
 }
 
 check_major_migration() {
-  local chart="${DIFF_TEMP_DIR}/migration-chart" output installed
+  local chart="${DIFF_TEMP_DIR}/migration-chart" output from to expected
   cp -R "./charts/$1/azurelustre-csi-driver" "${chart}" || return 1
   # The release pipeline sets the chart version independently of appVersion.
   yq -i '.version = "1.0.0-rc.1" | .appVersion = "v0.7.0"' "${chart}/Chart.yaml" || return 1
   local render=(helm template migration "${chart}" --kube-version "${KUBE_VERSION}")
   "${render[@]}" >/dev/null || return 1
-  if output=$("${render[@]}" --is-upgrade 2>&1) || [[ "${output}" != *"clean driver migration"* ]]; then
-    echo "Expected an upgrade with no identifiable installed chart to be refused: ${output}" >&2
+  if output=$("${render[@]}" --is-upgrade 2>&1) || [[ "${output}" != *"no cluster access"* ]]; then
+    echo "Expected an offline upgrade to report the unavailable lookup: ${output}" >&2
     return 1
   fi
+  # Helm adds the ownership annotations when it installs the rendered Deployment.
+  local controller="${DIFF_TEMP_DIR}/installed-controller.yaml" override
+  "${render[@]}" --show-only templates/controller-deployment.yaml --set-string csidriver.name=existing.csi.test |
+    yq eval '.metadata.annotations."meta.helm.sh/release-name" = .metadata.labels."app.kubernetes.io/instance" |
+      .metadata.annotations."meta.helm.sh/release-namespace" = .metadata.namespace | {"installedController": .}' - >"${controller}" || return 1
+  cat >"${chart}/templates/migration-test.yaml" <<'EOF'
+{{- include "azurelustre.checkCSIDriverRepair" (dict "root" . "controller" .Values.installedController) -}}
+EOF
+  local repair=("${render[@]}" --values "${controller}" --set-string csidriver.name=existing.csi.test)
+  "${repair[@]}" >/dev/null || return 1
+  while IFS='|' read -r override expected; do
+    if output=$("${repair[@]}" --set-string "${override}" 2>&1) || [[ "${output}" != *"${expected}"* ]]; then
+      echo "Expected CSIDriver repair with ${override} to stop with '${expected}': ${output}" >&2
+      return 1
+    fi
+  done <<'EOF'
+installedController.metadata.labels.helm\.sh/chart=azurelustre-csi-driver-0.7.0|clean driver migration
+installedController.metadata.annotations.meta\.helm\.sh/release-name=other|not owned by Helm release
+csidriver.name=another.csi.test|Keep csidriver.name unchanged
+EOF
   # Exercise the decision on the exact metadata shape returned by Helm lookup,
   # without connecting the verifier to a cluster.
   cat >"${chart}/templates/migration-test.yaml" <<'EOF'
 {{- $installed := dict "metadata" (dict "labels" (dict "helm.sh/chart" .Values.previousChart "app.kubernetes.io/version" "v9.0.0")) -}}
-{{- include "azurelustre.checkPostV0Upgrade" (dict "chart" .Chart "installed" $installed) -}}
+{{- include "azurelustre.checkReleaseMajor" (dict "chart" .Chart "installed" $installed) -}}
 EOF
-  for installed in azurelustre-csi-driver-0.7.0 unrecognized; do
-    if output=$("${render[@]}" --set-string "previousChart=${installed}" 2>&1) || [[ "${output}" != *"clean driver migration"* ]]; then
-      echo "Expected ${installed} to be refused before rollout: ${output}" >&2
-      return 1
+  while read -r from to expected; do
+    yq -i ".version = \"${to}\"" "${chart}/Chart.yaml" || return 1
+    if output=$("${render[@]}" --set-string "previousChart=${from}" 2>&1); then
+      [[ "${expected}" == allow ]] && continue
+    elif [[ "${expected}" != allow && "${output}" == *"${expected}"* ]]; then
+      continue
     fi
-  done
-  "${render[@]}" --set-string previousChart=azurelustre-csi-driver-1.0.0-alpha.1 >/dev/null || return 1
+    echo "Unexpected chart decision for ${from} -> ${to} (expected ${expected}): ${output}" >&2
+    return 1
+  done <<'EOF'
+azurelustre-csi-driver-0.7.0 1.0.0-rc.1 clean driver migration
+azurelustre-csi-driver-1.0.0-alpha.1 1.4.0 allow
+azurelustre-csi-driver-1.0.0 1.0.1 allow
+azurelustre-csi-driver-1.8.5_build.3 3.0.0 migration instructions for that release pair
+azurelustre-csi-driver-2.0.1 1.9.9 migration instructions for that release pair
+unrecognized 1.0.0 Cannot identify the installed chart
+azurelustre-csi-driver-0.0.0 0.0.0 allow
+azurelustre-csi-driver-1.0.0 0.0.0 migration instructions for that release pair
+EOF
   echo "Chart major migration guard passed"
 }
 

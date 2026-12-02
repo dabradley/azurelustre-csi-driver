@@ -143,13 +143,12 @@ For the full list of configurable values, version history, and advanced Helm usa
     as Helm. With matching manifests and images, the loader replaces an idle
     client without unmounting workloads or requiring a node restart.
 
-    Re-run `install-driver.sh` against the same cluster. The script deletes and
-    recreates the controller Deployment (its `spec.selector` is immutable and
-    changed in the chart restructure) and removes objects that were renamed
-    (the old monolithic node DaemonSet and the un-prefixed RBAC role/binding),
-    so the upgrade does not leave orphans or fail on the immutable selector.
-    Deleting the controller briefly interrupts volume provisioning until the
-    new controller pods become ready.
+    Starting with 1.0.0, run `install-driver.sh` from the target release
+    with `local`, against the same cluster and namespace. A compatible update
+    applies the controller and node workloads in place. If the installed and
+    target majors differ or the installed release cannot be identified, the
+    script stops before changing resources. Use Helm or the extension, not
+    this script, to update a chart-managed installation.
 
   - Uninstall:
 

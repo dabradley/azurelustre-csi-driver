@@ -40,13 +40,14 @@ func TestNamespaceGuards(t *testing.T) {
 		uninstallErr     string
 		targetVersion    string
 		installedVersion string
+		installedChart   string
 		unlabeledLegacy  bool
 	}{
 		{name: "fresh cluster"},
-		{name: "default namespace upgrade", driver: "present", nameNS: "kube-system", defaultNS: true},
-		{name: "same namespace upgrade", driver: "present", nameNS: "azurelustre-system"},
-		{name: "partial same namespace install", partOfNS: "azurelustre-system"},
-		{name: "legacy same namespace upgrade", driver: "present", legacyNS: "azurelustre-system"},
+		{name: "default namespace upgrade", driver: "present", nameNS: "kube-system", defaultNS: true, installedVersion: "latest"},
+		{name: "same namespace upgrade", driver: "present", nameNS: "azurelustre-system", installedVersion: "latest"},
+		{name: "partial same namespace install", partOfNS: "azurelustre-system", installErr: "no version label"},
+		{name: "existing app label in same namespace", driver: "present", legacyNS: "azurelustre-system", installedVersion: "latest"},
 		{name: "node only other namespace", driver: "present", nameNS: "other", installErr: "already installed", uninstallErr: "workloads exist"},
 		{name: "part of label only", partOfNS: "other", installErr: "already installed", uninstallErr: "workloads exist"},
 		{name: "legacy labels only", legacyNS: "other", installErr: "already installed", uninstallErr: "workloads exist"},
@@ -61,11 +62,15 @@ func TestNamespaceGuards(t *testing.T) {
 		{name: "force does not hide discovery errors", discoveryErr: "name", force: "1", installErr: "discovery failed", uninstallErr: "discovery failed"},
 		{name: "clean install of first major", targetVersion: "v1.0.0"},
 		{name: "patch within first major", driver: "present", nameNS: "kube-system", defaultNS: true, installedVersion: "v1.0.0", targetVersion: "v1.0.1"},
-		{name: "pre-v1 update", driver: "present", nameNS: "kube-system", defaultNS: true, installedVersion: "v0.6.0", targetVersion: "v0.7.0"},
+		{name: "skipped compatible minors", driver: "present", nameNS: "azurelustre-system", installedVersion: "v1.0.0", targetVersion: "v1.4.2"},
 		{name: "major update from pre-v1", driver: "present", nameNS: "kube-system", defaultNS: true, installedVersion: "v0.7.0", targetVersion: "v1.0.0-rc.1", installErr: "clean driver migration"},
-		{name: "unlabeled legacy CSIDriver", driver: "present", legacyNS: "kube-system", defaultNS: true, targetVersion: "v1.0.0", installErr: "unknown or legacy version"},
-		{name: "node only legacy install cannot be identified", legacyNS: "kube-system", defaultNS: true, targetVersion: "v1.0.0", installErr: "unknown or legacy version"},
-		{name: "unlabeled legacy daemonset with no CSIDriver or pods", unlabeledLegacy: true, defaultNS: true, targetVersion: "v1.0.0", installErr: "unknown or legacy version"},
+		{name: "unlabeled CSIDriver", driver: "present", legacyNS: "kube-system", defaultNS: true, targetVersion: "v1.0.0", installErr: "no version label"},
+		{name: "node only install cannot be identified", legacyNS: "kube-system", defaultNS: true, targetVersion: "v1.0.0", installErr: "no version label"},
+		{name: "unlabeled daemonset with no CSIDriver or pods", unlabeledLegacy: true, defaultNS: true, targetVersion: "v1.0.0", installErr: "no version label"},
+		{name: "skipped major", driver: "present", nameNS: "azurelustre-system", installedVersion: "v1.0.0", targetVersion: "v3.0.0", installErr: "migration instructions for that release pair"},
+		{name: "downgrade across majors", driver: "present", nameNS: "azurelustre-system", installedVersion: "v2.0.0", targetVersion: "v1.9.9", installErr: "migration instructions for that release pair"},
+		{name: "snapshot is not a compatible release", driver: "present", nameNS: "azurelustre-system", installedVersion: "v1.0.0", targetVersion: "latest", installErr: "Cannot change"},
+		{name: "do not adopt Helm installation by image version", driver: "present", nameNS: "azurelustre-system", installedVersion: "v1.0.0", installedChart: "azurelustre-csi-driver-2.0.0", targetVersion: "v1.1.0", installErr: "existing Helm release or AKS extension"},
 	}
 
 	root, err := filepath.Abs("../..")
@@ -92,6 +97,7 @@ func TestNamespaceGuards(t *testing.T) {
 					t.Setenv("TEST_DISCOVERY_ERROR", tt.discoveryErr)
 					t.Setenv("TEST_MUTATIONS", log)
 					t.Setenv("TEST_INSTALLED_VERSION", tt.installedVersion)
+					t.Setenv("TEST_INSTALLED_CHART", tt.installedChart)
 					t.Setenv("TEST_TARGET_VERSION", tt.targetVersion)
 					if tt.unlabeledLegacy {
 						t.Setenv("TEST_UNLABELED_LEGACY", "daemonset.apps/csi-azurelustre-node")
@@ -126,6 +132,7 @@ func TestNamespaceGuards(t *testing.T) {
 					}
 					if script == "install" {
 						applies := 9
+						require.NotContains(t, string(mutations), "delete -n "+namespace+" deployment csi-azurelustre-controller")
 						if tt.defaultNS {
 							applies = 8
 						}
@@ -153,21 +160,17 @@ fi
 if [[ "$1" == get ]]; then
   case "$2" in
     deployment.apps/csi-azurelustre-controller)
-      [[ "$3" == daemonset.apps/csi-azurelustre-node && "$4" == -n && "$6" == --ignore-not-found ]]
+      [[ "$3" == daemonset.apps/csi-azurelustre-node && "$*" == *" -n "*" --ignore-not-found -o name" ]]
       printf '%s' "${TEST_UNLABELED_LEGACY}"
       ;;
-    csidriver)
-      [[ "$3" == azurelustre.csi.azure.com && "$*" == *"app\\.kubernetes\\.io/version"* ]]
-      printf '%s' "${TEST_INSTALLED_VERSION}"
-      ;;
     csidrivers.storage.k8s.io)
-      [[ "$3" == azurelustre.csi.azure.com && "$4" == --ignore-not-found ]]
+      [[ "$3" == azurelustre.csi.azure.com && "$4" == --ignore-not-found && "$*" == *'app\.kubernetes\.io/version'* && "$*" == *'helm\.sh/chart'* ]]
       if [[ "${TEST_DISCOVERY_ERROR}" == driver ]]; then
         echo "discovery failed" >&2
         exit 1
       fi
       if [[ -n "${TEST_DRIVER}" ]]; then
-        echo csidriver.storage.k8s.io/azurelustre.csi.azure.com
+        printf 'azurelustre.csi.azure.com|%s|%s' "${TEST_INSTALLED_VERSION}" "${TEST_INSTALLED_CHART}"
       fi
       ;;
     deployments.apps,daemonsets.apps,pods)
