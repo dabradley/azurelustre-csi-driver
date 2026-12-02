@@ -578,7 +578,21 @@ func (d *Driver) createSubDir(ctx context.Context, vol *lustreVolume, mountPath,
 	}
 
 	defer func() {
-		if cleanupErr := d.internalUnmount(ctx, mountPath); cleanupErr != nil {
+		// Once mounted, the private target needs cleanup even if kubelet has
+		// cancelled publish. Finish inline while the volume/target is still locked.
+		cleanupErr := d.internalUnmount(ctx, mountPath)
+		if ctx.Err() != nil && (status.Code(cleanupErr) == codes.Canceled || status.Code(cleanupErr) == codes.DeadlineExceeded) {
+			// Cancellation stopped lock acquisition, not an unmount in progress.
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			cleanupErr = d.internalUnmount(cleanupCtx, mountPath)
+		}
+		if cleanupErr != nil {
+			klog.ErrorS(cleanupErr, "Could not clean up temporary Lustre mount", "target", mountPath)
+			if ctx.Err() != nil {
+				err = status.FromContextError(ctx.Err()).Err()
+				return
+			}
 			if err == nil {
 				err = temporaryCleanupError(mountPath, cleanupErr)
 				return
@@ -588,6 +602,9 @@ func (d *Driver) createSubDir(ctx context.Context, vol *lustreVolume, mountPath,
 		}
 	}()
 
+	if err := ctx.Err(); err != nil {
+		return status.FromContextError(err).Err()
+	}
 	klog.V(2).Infof("Making subdirectory at %q", internalVolumePath)
 
 	return makeSubDirInMountRoot(d.workingMountDir, mountPath, subDirPath)

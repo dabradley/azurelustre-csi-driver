@@ -17,6 +17,7 @@ limitations under the License.
 package azurelustre
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -165,6 +166,51 @@ func TestInternalMountAndCleanupRejectEscapingPaths(t *testing.T) {
 		require.Error(t, err)
 		assert.Empty(t, mounter.GetLog())
 	})
+}
+
+type cancelAfterMount struct {
+	mount.Interface
+	cancel context.CancelFunc
+}
+
+func (m cancelAfterMount) MountSensitiveWithoutSystemdWithMountFlags(source, target, fsType string, options, sensitiveOptions, mountFlags []string) error {
+	err := m.Interface.MountSensitiveWithoutSystemdWithMountFlags(source, target, fsType, options, sensitiveOptions, mountFlags)
+	if err == nil {
+		m.cancel()
+	}
+	return err
+}
+
+func TestCancelledPublishReleasesItsTemporaryMountBeforeUnlocking(t *testing.T) {
+	d, mounter, _ := newNodeMountTestDriver(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d.mounter.Interface = cancelAfterMount{Interface: mounter, cancel: cancel}
+	target := filepath.Join(t.TempDir(), "target")
+	id := "volume#lustrefs#127.0.0.1#child#f#"
+	request := &csi.NodePublishVolumeRequest{
+		VolumeId: id, TargetPath: target,
+		VolumeContext: map[string]string{VolumeContextMGSIPAddress: "127.0.0.1", VolumeContextSubDir: "child"},
+		VolumeCapability: &csi.VolumeCapability{
+			AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+			AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER},
+		},
+	}
+	internal, err := getInternalMountPath(d.workingMountDir, target)
+	require.NoError(t, err)
+	unmount := mounter.UnmountFunc
+	mounter.UnmountFunc = func(path string) error {
+		require.Equal(t, internal, path)
+		_, retryErr := d.NodeUnpublishVolume(t.Context(), &csi.NodeUnpublishVolumeRequest{VolumeId: id, TargetPath: target})
+		require.Equal(t, codes.Aborted, status.Code(retryErr), "the caller's target must remain locked through cleanup")
+		return unmount(path)
+	}
+
+	_, err = d.NodePublishVolume(ctx, request)
+	require.Equal(t, codes.Canceled, status.Code(err))
+	require.Empty(t, mounter.MountPoints, "a cancelled publish must not keep the client busy with a private mount")
+	require.NoDirExists(t, internal)
+	require.Len(t, mounter.GetLog(), 2)
 }
 
 func TestNodeUnpublishRetriesTemporaryCleanup(t *testing.T) {

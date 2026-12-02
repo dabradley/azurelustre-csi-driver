@@ -146,9 +146,36 @@ func TestMountContinuesWhenLoaderFinishesBeforeDeadline(t *testing.T) {
 			t.Fatalf("mount returned before the loader released its lock: %v", err)
 		default:
 		}
+
 		require.Empty(t, mounter.GetLog())
 		require.NoError(t, unix.Flock(int(loader.Fd()), unix.LOCK_UN))
 		require.NoError(t, <-done, "the same request should complete without a kubelet retry")
 		require.Len(t, mounter.MountPoints, 1)
+	})
+}
+
+func TestWaitingUnmountHonorsDeadlineWhileAnotherNodeOperationRuns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d, mounter, _ := newNodeMountTestDriver(t)
+		target := t.TempDir()
+		require.NoError(t, mounter.Mount("10.0.0.4@tcp:/lustrefs", target, "lustre", nil))
+		locked, release, finished := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+		go func() {
+			finished <- d.withMountLock(t.Context(), true, func() error {
+				close(locked)
+				<-release
+				return nil
+			})
+		}()
+		<-locked
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		err := d.unmountVolumeAtPath(ctx, target)
+		close(release)
+		require.NoError(t, <-finished)
+		require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+		require.Len(t, mounter.MountPoints, 1)
+		require.NoError(t, d.unmountVolumeAtPath(t.Context(), target))
+		require.Empty(t, mounter.MountPoints)
 	})
 }

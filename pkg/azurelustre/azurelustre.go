@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -169,7 +168,7 @@ type Driver struct {
 	// A map storing all volumes with ongoing operations so that additional operations
 	// for that same volume (as defined by VolumeID) return an Aborted error
 	volumeLocks      *volumeLocks
-	kernelModuleLock sync.Mutex
+	kernelModuleLock chan struct{} // One node-wide mount/unmount operation, with cancellable acquisition.
 	clientStateDir   string
 
 	cloud              *azureconfig.Config
@@ -195,6 +194,7 @@ func NewDriver(ctx context.Context, options *DriverOptions) (*Driver, error) {
 func newDriver(ctx context.Context, options *DriverOptions, newPingCache func(util.CommandRunnerInterface) (*clusterPingCache, error), azureTransport policy.Transporter) (*Driver, error) {
 	d := Driver{
 		volumeLocks:                  newVolumeLocks(),
+		kernelModuleLock:             make(chan struct{}, 1),
 		enableAzureLustreMockMount:   options.EnableAzureLustreMockMount,
 		enableAzureLustreMockDynProv: options.EnableAzureLustreMockDynProv,
 		allowUnadvertisedZones:       options.AllowUnadvertisedZones,

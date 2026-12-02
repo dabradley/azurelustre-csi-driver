@@ -78,8 +78,12 @@ func withClientLock(ctx context.Context, dir string, needsClient bool, run func(
 
 func (d *Driver) withMountLock(ctx context.Context, needsClient bool, run func() error) error {
 	return withClientLock(ctx, d.clientStateDir, needsClient, func() error {
-		d.kernelModuleLock.Lock()
-		defer d.kernelModuleLock.Unlock()
+		select {
+		case <-ctx.Done():
+			return status.FromContextError(ctx.Err()).Err()
+		case d.kernelModuleLock <- struct{}{}:
+			defer func() { <-d.kernelModuleLock }()
+		}
 		if err := ctx.Err(); err != nil {
 			return status.FromContextError(err).Err()
 		}
