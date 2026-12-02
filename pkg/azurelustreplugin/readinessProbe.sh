@@ -18,15 +18,24 @@
 # Used as the loader sidecar's startupProbe and readinessProbe: the startupProbe
 # gates the driver and registrar containers on LNet being up, and the
 # readinessProbe feeds pod readiness. It is deliberately NOT the sidecar's
-# livenessProbe -- that is a narrower "is the lnet module still loaded" check,
-# so recoverable LNet config drift (which the reconcile loop repairs in place)
-# cannot trigger a restart.
+# livenessProbe, which checks for LNet or progress during module replacement.
+# Recoverable LNet configuration drift does not trigger a restart.
 # The CSI driver container's own health is covered by the livenessprobe sidecar
 # (gRPC Probe over the socket) and node-driver-registrar, so it needs no script.
 
 set -euo pipefail
 
+# The loader calls this probe under its shared lock before clearing the
+# marker. Kubelet probes must not race unloading or autoload a partial stack.
+if [[ "${1:-}" != --locked ]]; then
+    client_dir=/run/azurelustre-csi
+    exec 9>>"${client_dir}/lustre-client.lock"
+    flock -sn 9 || { echo "Loader is changing the Lustre stack"; exit 1; }
+    [[ ! -e "${client_dir}/activation-incomplete" ]] || { echo "Lustre client activation is incomplete"; exit 1; }
+fi
+
 # LNet must respond.
+[[ -d /sys/module/lustre ]] || { echo "Lustre client module is not loaded"; exit 1; }
 if ! lnetctl net show >/dev/null 2>&1; then
     echo "LNet not available or not configured"
     exit 1

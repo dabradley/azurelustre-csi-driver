@@ -170,6 +170,7 @@ type Driver struct {
 	// for that same volume (as defined by VolumeID) return an Aborted error
 	volumeLocks      *volumeLocks
 	kernelModuleLock sync.Mutex
+	clientStateDir   string
 
 	cloud              *azureconfig.Config
 	resourceGroup      string
@@ -207,6 +208,9 @@ func newDriver(ctx context.Context, options *DriverOptions, newPingCache func(ut
 	d.podRole = controllerPod
 	if d.NodeID != "" {
 		d.podRole = nodePod
+		if !d.enableAzureLustreMockMount {
+			d.clientStateDir = "/run/azurelustre-csi"
+		}
 	}
 
 	credFile := azureConfigFilePath()
@@ -254,9 +258,12 @@ func newDriver(ctx context.Context, options *DriverOptions, newPingCache func(ut
 		}
 	}
 
-	if d.pingChecker, err = newPingCache(&util.DefaultCommandRunner{}); err != nil {
+	checker, err := newPingCache(&util.DefaultCommandRunner{})
+	if err != nil {
 		return nil, fmt.Errorf("failed to initialize ping cache: %w", err)
 	}
+	checker.clientStateDir = d.clientStateDir
+	d.pingChecker = checker
 
 	return &d, nil
 }

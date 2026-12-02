@@ -229,6 +229,7 @@ fullnameOverride: ""
 podAnnotations: {}
 podLabels: {}
 paths:
+  clientState: /run/azurelustre-csi
   kubelet: /var/lib/kubelet
   kubernetes: /etc/kubernetes
   dev: /dev

@@ -56,14 +56,23 @@ See [Driver Identity](../docs/driver-parameters.md#driver-identity). Changing
 the name is not a volume-preserving migration.
 
 > [!IMPORTANT]
-> **Stop every workload using Lustre on the affected nodes before upgrading.** An
-> upgrade restarts the node pods. If the release changes the Lustre client
-> version, the new kernel modules can only load once the old ones are unloaded,
-> and the kernel refuses to unload them while any Lustre filesystem is mounted.
-> Drain or scale down every pod holding a Lustre volume first, and **wait until
-> the volumes are actually unmounted before upgrading** -- deleting a pod returns
-> before the kubelet has finished unmounting its volumes, and an upgrade started
-> in that window hits a mount that is still going away.
+> The idle-client upgrade behavior is for releases **after v0.7.0** where both
+> the installed and target drivers implement it. Do not rely on it when leaving
+> an older release. Follow the adopting release's migration instructions; it may
+> require a fresh driver install. Do not bypass the uninstall guard or delete a
+> data-bearing volume just to change driver versions.
+
+Between compatible participating releases, the node pods roll normally. A busy
+node keeps its loaded client for existing and new mounts. If a different client
+is requested, the loader waits for the last mount **and local Lustre cleanup**
+before switching. A permanently mounted node can stay on the old build indefinitely.
+For an urgent fix, arrange workload relocation or shutdown on that node and verify
+the [loaded client versions](../docs/csi-debug.md#check-loaded-client-versions).
+If the new driver requires functionality missing from a module that might
+still be loaded, the driver and module must be upgraded together. This and
+other incompatible changes ship as a new **chart/extension major**. Follow
+that release's migration instructions before returning nodes to service;
+a completed chart rollout does not prove that the required module is running.
 
     CHART_VERSION=0.7.0
     helm upgrade azurelustre --wait \
@@ -75,11 +84,55 @@ Or from local chart:
 
     helm upgrade azurelustre ./charts/latest/azurelustre-csi-driver --namespace kube-system
 
-If Lustre volumes are still mounted when the new node pods start and the release
-changes the client version, the upgrade does not take effect on those nodes: the
-old client stays resident, mounts keep using the old version, and the
-`lustre-loader` container logs a `WARNING` naming both versions. Stop the
-workloads and restart the node pods to complete the upgrade.
+A completed rollout means the pods changed, not necessarily the kernel modules.
+The loader retries on its normal interval; restarting it is not required.
+Rollback follows the same rule: reverting the release does not immediately
+downgrade a busy node. Only roll back in place if its userspace supports the
+running module.
+
+### AKS extension update modes
+
+Set `--auto-upgrade-mode` on `az k8s-extension create` or change it on an
+existing `microsoft.azuremanagedlustre` instance with `update`. For example,
+if the installed **extension** is `1.2.3` (illustrative versions):
+
+| Mode | What Azure may install automatically |
+| --- | --- |
+| `none` | Nothing, not even patches. Use `--version` with `none` to select an exact published version. |
+| `patch` | Patches in `1.2.x`, such as `1.2.4`; not `1.3.0`. |
+| `compatible` (default) | Compatible minor and patch releases in `1.x`, such as `1.3.0`; not `2.0.0`. |
+
+None of these modes opts an installed standard extension into a new major.
+The release train (normally `stable`) determines which published releases
+are offered, not whether a major boundary can be crossed. These are **extension**
+settings, not the AKS cluster or node-image auto-upgrade channel. They do not
+apply to a bare Helm or manifest installation.
+
+Set `RG`, `CLUSTER`, and `EXTENSION` to the resource group, AKS cluster, and
+installed extension **instance name**. In Bash:
+
+    instance=(--resource-group "$RG" --cluster-name "$CLUSTER" --cluster-type managedClusters --name "$EXTENSION")
+    az k8s-extension show "${instance[@]}" \
+      --query '{installed:currentVersion,pinned:version,mode:autoUpgradeMode,legacy:autoUpgradeMinorVersion,train:releaseTrain}'
+
+    # Follow patches only. Use compatible instead to follow minors and patches.
+    az k8s-extension update "${instance[@]}" --auto-upgrade-mode patch
+
+To select a new major, read its migration instructions first; an in-place
+update may not be supported. When it is, set `TARGET_VERSION` to the exact
+published version and explicitly request it:
+
+    az k8s-extension update "${instance[@]}" --auto-upgrade-mode none --version "$TARGET_VERSION"
+    # After successful migration, optionally resume automatic updates on the new major.
+    az k8s-extension update "${instance[@]}" --auto-upgrade-mode compatible
+
+Older CLI versions expose only `--auto-upgrade-minor-version`: `true` means
+`compatible`; `false` means `none`. That Boolean cannot select patch-only
+updates. Do not combine the two flags. See the [extension update API](https://learn.microsoft.com/rest/api/kubernetesconfiguration/extensions/extensions/update#autoupgrademode),
+[CLI reference](https://learn.microsoft.com/cli/azure/k8s-extension#az-k8s-extension-update),
+and [guidance on major upgrades](https://learn.microsoft.com/azure/azure-arc/kubernetes/extensions#upgrade-an-extension-instance).
+Azure reports the installed extension version; use the [node client check](../docs/csi-debug.md#check-loaded-client-versions)
+to see which kernel module is actually serving mounts.
 
 ## Uninstall
 
@@ -89,6 +142,10 @@ The pre-delete guard is enabled by default. It blocks uninstall while any PV's
 `spec.csi.driver` matches `csidriver.name`, cluster-wide and in any PV phase,
 including static and retained volumes. It cannot detect a `CreateVolume`
 operation before its PV exists. It fails closed if the check cannot run.
+
+Uninstall leaves the node's client lock file and any unfinished-upgrade marker
+in place. They contain no volume data. With the default host path
+(`/run/azurelustre-csi`), the next node reboot clears them; no cleanup hook is needed.
 
 These Bash examples require `kubectl` and Helm 3.7+. Confirm the context and use
 the installed release's namespace and driver name:
@@ -297,6 +354,7 @@ driver image family when it packages a chart:
 | `IsWorkloadIdentityEnabled` | Enable controller workload identity | `Disabled` |
 | `IdentityClientId` | Workload identity client ID (required when enabled) | `""` |
 | `IdentityTenantId` | Optional cross-tenant workload identity tenant ID | `""` |
+| `paths.clientState` | Host runtime directory shared by the loader and driver; keep it separate from the CSI socket and unchanged across upgrades | `/run/azurelustre-csi` |
 | `paths.kubelet` | Host kubelet path | `/var/lib/kubelet` |
 | `paths.kubernetes` | Host Kubernetes config path | `/etc/kubernetes` |
 | `paths.dev` | Host /dev path | `/dev` |

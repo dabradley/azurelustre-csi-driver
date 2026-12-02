@@ -17,7 +17,7 @@ kubectl get pods,deployments,daemonsets -A -l app.kubernetes.io/name=azurelustre
 >
 > | Container | Role | Probes | Look here for |
 > | --------- | ---- | ------ | ------------- |
-> | `lustre-loader` | native sidecar (init container with `restartPolicy: Always`) that loads the Lustre kernel modules + brings up LNet, then runs an LNet reconcile loop for the life of the pod | `startupProbe` + `readinessProbe` = `/app/readinessProbe.sh` (LNet health); `livenessProbe` = `test -d /sys/module/lnet` | kernel modules, LNet/NIDs, metapackage install |
+> | `lustre-loader` | native sidecar (init container with `restartPolicy: Always`) that loads the Lustre kernel modules + brings up LNet, then runs an LNet reconcile loop for the life of the pod | `startupProbe` + `readinessProbe` = `/app/readinessProbe.sh` (LNet health); `livenessProbe` = `/app/entrypoint.sh --loader-live` | kernel modules, LNet/NIDs, metapackage install |
 > | `azurelustre` | CSI driver: installs userspace tools, then serves the gRPC socket | `startupProbe` + `livenessProbe` = `/healthz` (port 29763); `readinessProbe` = `test -S /csi/csi.sock` | userspace utils install, mounts, gRPC/CSI logs |
 > | `liveness-probe` | exposes the driver `/healthz` to the kubelet | — | — |
 > | `node-driver-registrar` | registers the driver socket with the kubelet | `startupProbe` + `livenessProbe` = `/healthz` (port 29764; registration socket responds) | kubelet registration |
@@ -61,7 +61,7 @@ In the `lustre-loader` init container you should see:
 
 - `Startup: exec [/app/readinessProbe.sh]`
 - `Readiness: exec [/app/readinessProbe.sh]`
-- `Liveness: exec [/bin/sh -c test -d /sys/module/lnet]`
+- `Liveness: exec [/app/entrypoint.sh --loader-live]`
 
 and in the `azurelustre` container:
 
@@ -109,11 +109,11 @@ Look for:
 - `Loading the LNet.` — modules being loaded on a fresh pod
 - `LNet is loaded skip the load` — modules already resident (e.g. after a sidecar restart)
 - `Running Lustre kernel module version <v> matches the installed client.` — the loaded modules are the version this pod installed
-- `WARNING: the Lustre client upgrade did not take effect on this node` — the resident modules are an older version and could not be replaced; see [Teardown behavior](#teardown-behavior-sigterm-and-termination)
-- `Loader ready; entering LNet reconcile loop` — startup complete
+- `WARNING: Lustre update pending` — the loaded and requested builds differ; see [Check loaded client versions](#check-loaded-client-versions).
+- `Activated and verified Lustre client` — the loader finished switching to the reported build
 - `LNet tcp network missing interfaces; reconfiguring.` / `Adding interface: eth0` — the reconcile loop repairing config drift
 - `LNet reconciliation did not complete this cycle` — a reconcile pass failed; the loop retries, but repeated occurrences mean LNet cannot be repaired in place
-- `WARNING: Lustre kernel modules could not be unloaded and remain loaded on this node` — logged by a *terminating* pod; see [Teardown behavior](#teardown-behavior-sigterm-and-termination)
+- `WARNING: local Lustre teardown did not complete` — the terminating loader could not verify an idle, unloaded stack within its budget.
 - `Error: Could not install necessary Lustre packages` followed by `Note: the package manager cannot distinguish…` — the install failed; the note explains why "package not found" is ambiguous
 
 ### Slow Ubuntu package downloads during startup
@@ -266,10 +266,11 @@ has finished; check its resource state before taking further action.
 
 - `kubectl get pod` shows the `lustre-loader` init container with a climbing `RESTARTS` count
 
-The loader's `livenessProbe` (`test -d /sys/module/lnet`) restarts the sidecar
-**only** when the `lnet` kernel module is gone — an unrecoverable in-process
-state. The restart reloads the modules. Transient LNet *config* drift does
-**not** restart the sidecar; the reconcile loop repairs it in place.
+While LNet is loaded, configuration drift affects readiness, not liveness.
+During module replacement LNet can be absent temporarily. Each new replacement
+step observed while the loader holds the exclusive lock resets the liveness
+failure count. Five consecutive checks with neither LNet nor new progress
+restart the loader. An abandoned activation marker alone does not count.
 
 ```sh
 # Why did it restart?
@@ -307,44 +308,60 @@ kubectl exec -n kube-system <pod-name> -c lustre-loader -- lnetctl ping <nid>
 
 ### Teardown behavior (SIGTERM and termination)
 
-On pod deletion the `lustre-loader` sidecar's main loop traps `SIGTERM` and
-unloads the Lustre kernel modules so no stale modules are left on the host
-(important before a node driver upgrade), then exits within a few seconds rather
-than waiting out the full termination grace period. If the modules cannot be
-unloaded -- most often because a filesystem is still mounted -- the loader logs
-a line beginning with `WARNING:` stating that they remain loaded. (The warning is
-visible via cluster log aggregation; a terminating pod's logs are not retained by
-`kubectl` after deletion.)
+After package setup, the built-in loader uses a 15-second shutdown budget to
+check for an idle client and attempt a normal unload. A successful CSI unmount
+does not prove local teardown has finished: Lustre can still have module
+references and client devices. The loader releases its lock between attempts.
+It does not force module removal or hold up VM retirement. Module absence
+is a local observation, not a server acknowledgement. During package
+installation or abrupt node loss the shutdown handler may not run.
 
-The modules stay resident until something unloads them. There are two ways to
-clear them:
+### Check loaded client versions
 
-1. Reinstall the driver, remove your workloads from the node so the driver can
-   unload the modules cleanly, then upgrade or uninstall again. Wait until the
-   volumes are actually unmounted before restarting the node pod — deleting a
-   workload pod returns before the kubelet has finished unmounting, and the
-   container that performs the unmount is the one you are about to restart.
-   Confirm with `kubectl exec -n kube-system <node-pod> -c azurelustre -- sh -c 'mount | grep -c lustre'`
-   (expect `0`).
-2. Reboot the node.
-
-If the modules were left loaded and the driver is later upgraded to a different
-Lustre client version, the new loader cannot replace them. It logs a `WARNING:`
-on start saying the upgrade did not take effect and naming both versions; mounts
-on that node keep using the old client. The same two options above apply.
-
-A pod deleted *during* the loader's initial package install (before the modules
-are loaded) exits with nothing to unload, but termination may take up to the
-termination grace period (default 30s): the shell only runs its exit handler
-once the in-flight `tdnf`/`apt` install command returns. This affects only the
-brief install window and leaves no state behind (no modules are loaded yet).
+After the DaemonSets finish rolling out, compare each node pod's configured
+target with the module actually running in the host kernel. Use the driver's
+installation namespace. A node without a running node pod has unknown status;
+while a rollout is in progress, an old pod still reports its own target.
+The CSI `Probe` RPC establishes that the driver is responding; it does not
+verify that the kernel client is ready for new mounts or matches the target.
 
 ```sh
-# Confirm a freshly recreated pod reloaded modules (i.e. the previous pod
-# unloaded them on teardown): its loader logs "Loading the LNet." rather than
-# "LNet is loaded skip the load".
-kubectl logs -n kube-system <new-pod-name> -c lustre-loader | grep -E "Loading the LNet|skip the load"
+ns=kube-system
+printf 'NODE\tLOADED\tTARGET\tSTATUS\n'
+kubectl get pods -n "$ns" -l app=csi-azurelustre-node \
+  -o custom-columns=NODE:.spec.nodeName,POD:.metadata.name --no-headers |
+while read -r node pod; do
+  printf '%s\t' "$node"
+  kubectl exec -n "$ns" "$pod" -c lustre-loader -- bash -c '
+    target="${LUSTRE_VERSION}_${CLIENT_SHA_SUFFIX//-/_}"
+    loaded=$(cat /sys/module/lustre/version 2>/dev/null) || loaded=unknown
+    status=pending
+    if [[ "$loaded" == unknown || -e /run/azurelustre-csi/activation-incomplete ]]; then status=unknown
+    elif [[ "$loaded" == "$target" ]]; then status=current; fi
+    printf "%s\t%s\t%s\n" "$loaded" "$target" "$status"
+  ' || printf 'unknown\tunknown\tunknown\n'
+done
 ```
+
+**Pending update: the old client is still serving workloads.** On a compatible
+upgrade, `pending` means the loaded build differs from the target. Existing
+pods keep doing I/O, and new pods can mount and unmount using the loaded client.
+A node with a permanent mount can stay `pending` indefinitely; the new build
+and its fixes are not active there.
+
+**Switch in progress: a pod requesting a mount may have to wait.** The loader
+starts replacing a running client only after the last mount and local Lustre
+cleanup are finished. Mount and unmount requests wait while it changes the
+modules and LNet. Once those changes are done, unmounts can proceed. New
+mounts get a retryable error until the final health check succeeds; kubelet
+retries them without the user having to recreate the pod.
+
+The check reports `unknown` if activation is incomplete or it cannot read the
+loaded version. If the loader's final health check fails or exceeds 10 seconds,
+it leaves the marker in place and tries again on its next pass. If new mounts
+keep retrying, check the loader logs for a package, module load or LNet error
+and restore a working target build if needed. The loader does not fetch an old
+package. Do not remove the marker by hand.
 
 ### Watch probe events in real time
 

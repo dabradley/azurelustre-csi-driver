@@ -25,10 +25,13 @@ helm install azurelustre --wait \
 To upgrade:
 
 > [!IMPORTANT]
-> **Stop every workload using Lustre on the affected nodes before upgrading.** An
-> upgrade restarts the node pods. If the release changes the Lustre client
-> version, the new kernel modules can only load once the old ones are unloaded,
-> and the kernel refuses to unload them while any Lustre filesystem is mounted.
+> Upgrades from v0.7.0 or earlier do not have idle-client replacement; follow
+> the release's migration instructions. For compatible releases that both
+> support it, workloads may stay mounted and the loader updates each client
+> when idle. See [Upgrade](../charts/README.md#upgrade), including how to
+> verify that an urgent fix is actually loaded. This behavior applies to the
+> matching extension chart and images as well. If installed as an AKS
+> extension, see [extension update modes and major-version migration](../charts/README.md#aks-extension-update-modes).
 
 ```shell
 CHART_VERSION=0.7.0
@@ -136,11 +139,9 @@ For the full list of configurable values, version history, and advanced Helm usa
 
 - Upgrade in place:
 
-    **Stop every workload using Lustre on the affected nodes before upgrading.**
-    The upgrade restarts the node pods. If the release changes the Lustre client
-    version, the new kernel modules can only load once the old ones are
-    unloaded, and the kernel refuses to unload them while any Lustre filesystem
-    is mounted.
+    Follow the same [compatibility and first-install boundary](../charts/README.md#upgrade)
+    as Helm. With matching manifests and images, the loader replaces an idle
+    client without unmounting workloads or requiring a node restart.
 
     Re-run `install-driver.sh` against the same cluster. The script deletes and
     recreates the controller Deployment (its `spec.selector` is immutable and
@@ -265,10 +266,16 @@ Kubernetes then restarts it with backoff.
 
 | Container | Kind | Responsibility | Health checks |
 | --------- | ---- | -------------- | ------------- |
-| `lustre-loader` | native sidecar (init container with `restartPolicy: Always`) | Installs the full Lustre client metapackage, loads the kernel modules into the shared host kernel, configures LNet, then runs an LNet-config reconcile loop for the life of the pod. | `startupProbe` + `readinessProbe`: `/app/readinessProbe.sh` (full LNet health — NIDs, self-ping, interfaces). `livenessProbe`: `test -d /sys/module/lnet` (restart only if the kernel module disappears). |
+| `lustre-loader` | native sidecar (init container with `restartPolicy: Always`) | Installs the full Lustre client metapackage, loads the kernel modules into the shared host kernel, configures LNet, then runs an LNet-config reconcile loop for the life of the pod. | `startupProbe` + `readinessProbe`: `/app/readinessProbe.sh` (full LNet health — NIDs, self-ping, interfaces). `livenessProbe`: `/app/entrypoint.sh --loader-live` (LNet present or module replacement progressing). |
 | `azurelustre` | driver | Installs the userspace Lustre tools, then serves the CSI gRPC API. | `startupProbe`: `/healthz` HTTP on port 29763 (holds off the liveness check while the utils install runs). `readinessProbe`: `test -S /csi/csi.sock` (driver socket is serving). `livenessProbe`: `/healthz` HTTP on port 29763. |
 | `liveness-probe` | sidecar | Exposes the driver's `/healthz` endpoint to the kubelet. | — |
 | `node-driver-registrar` | sidecar | Registers the driver socket with the kubelet. | `startupProbe` + `livenessProbe`: `/healthz` HTTP on port 29764 (registration socket responds; not confirmation of completed kubelet registration). |
+
+Only `lustre-loader` and `azurelustre` mount the node's client state directory
+at `/run/azurelustre-csi`. Their lock and unfinished-upgrade marker survive
+pod replacement on the same node. By default, the next node reboot clears
+both files along with the kernel state they describe. Neither file belongs beside the
+[CSI socket](https://github.com/container-storage-interface/spec/blob/v1.12.0/spec.md#filesystem).
 
 The pod's overall `Ready` condition is the AND of every container's readiness,
 including the `lustre-loader` sidecar (a native sidecar's `readinessProbe`
@@ -377,7 +384,7 @@ Because the node plugin is split into a `lustre-loader` startup sidecar and an `
 
 | `AZURELUSTRE_CSI_ROLE` | Container | The custom script must |
 | --- | --- | --- |
-| `loader` | `lustre-loader` sidecar | Install the full Lustre client (kmod + kernel + utils), load the kernel modules into the shared host kernel, configure LNet, then keep running for the life of the pod (e.g. an LNet reconcile loop). It must **not** exec the CSI driver binary. |
+| `loader` | `lustre-loader` sidecar | Install the full client, load the kernel modules and configure LNet. To support idle client upgrades, preserve the built-in loader's shared lock, idle checks and recovery marker; replacing the entrypoint replaces these protections. This role must **not** exec the CSI driver binary. |
 | `driver` | `azurelustre` | Install only the userspace Lustre utils, then `exec "$@"` to launch the CSI driver binary passed by `start.sh`. |
 | `controller` | controller deployment | Just `exec "$@"` — no kernel-module work. (The controller does not mount the ConfigMap, so an override never reaches it; the built-in entrypoint handles this role.) |
 

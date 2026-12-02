@@ -34,10 +34,10 @@ function add_net_interfaces() {
   [[ "${quiet}" == "quiet" ]] || echo "$(date -u) Determining ethernet interfaces."
   [[ "${quiet}" == "quiet" ]] || echo "$(date -u) Route table is:"
   [[ "${quiet}" == "quiet" ]] || ip route list
-  interface_list=$(ip route show | sed -n 's/.*\s\+dev\s\+\([^ ]\+\).*/\1/p' | sort -u)
+  interface_list=$(ip route show | sed -n 's/.*\s\+dev\s\+\([^ ]\+\).*/\1/p' | sort -u) || return 1
   ethernet_interfaces=()
   for interface in ${interface_list}; do
-    interface_info=$(ip link show "${interface}")
+    interface_info=$(ip link show "${interface}") || return 1
     if [[ "${interface_info}" =~ 'SLAVE' ]]; then
       [[ "${quiet}" == "quiet" ]] || echo "$(date -u) Not adding slave interface: ${interface}"
     elif [[ "${interface_info}" =~ 'link-netns' ]]; then
@@ -69,16 +69,13 @@ function add_net_interfaces() {
       [[ "${quiet}" == "quiet" ]] || echo "$(date -u) Interface already added, skipping: ${interface}"
     else
       echo "$(date -u) Adding interface: ${interface}"
-      timeout 10 lnetctl net add --net tcp --if "${interface}"
+      timeout 10 lnetctl net add --net tcp --if "${interface}" || return 1
     fi
   done
 }
 
 # load_lnet loads the LNet/Lustre client kernel modules and configures the LNet
-# tcp network. It is idempotent and safe to call repeatedly. Because it issues
-# modprobe, it runs once at loader startup and is also the path the sidecar's
-# livenessProbe-driven restart relies on to (re)load a wedged module. It is
-# NOT called from the steady-state reconcile loop (see reconcile_lnet).
+# tcp network. The loader calls it under the exclusive client lock.
 function load_lnet() {
   local init_lnet="true"
 
@@ -88,32 +85,32 @@ function load_lnet() {
     if grep -q interfaces <<<"${tcp_net_show}"; then
       echo "$(date -u) LNet is loaded skip the load"
       echo "$(date -u) Adding missing interfaces"
-      add_net_interfaces
+      add_net_interfaces || return 1
       init_lnet="false"
     else
       all_net_show=$(timeout 10 lnetctl net show 2>/dev/null || true)
       if grep -q "net type: tcp" <<<"${all_net_show}"; then
         # There may be a default configuration with no interface.
         # This is configured by an old version CSI.
-        timeout 10 lnetctl net del --net tcp
+        timeout 10 lnetctl net del --net tcp || return 1
       fi
     fi
   fi
 
   if [[ "${init_lnet}" == "true" ]]; then
     echo "$(date -u) Loading the LNet."
-    modprobe -v lnet
-    modprobe -v ksocklnd skip_mr_route_setup=1
-    timeout 10 lnetctl lnet configure
+    modprobe -v lnet || return 1
+    modprobe -v ksocklnd skip_mr_route_setup=1 || return 1
+    timeout 10 lnetctl lnet configure || return 1
 
-    add_net_interfaces
+    add_net_interfaces || return 1
 
     echo "$(date -u) Done"
   fi
 
   echo "$(date -u) Enabling Lustre client kernel modules."
-  modprobe -v mgc
-  modprobe -v lustre
+  modprobe -v mgc || return 1
+  modprobe -v lustre || return 1
 
   echo "$(date -u) Enabled Lustre client kernel modules."
 }
@@ -149,26 +146,133 @@ function reconcile_lnet() {
   return "${rc}"
 }
 
-# teardown_lnet unloads the Lustre/LNet kernel modules when the loader sidecar
-# terminates so a driver upgrade does not leave stale modules resident. It runs
-# from the SIGTERM trap, not a preStop hook, so it shares PID 1 with the reconcile
-# loop and bash cannot run the two concurrently -- teardown cannot race the loop
-# re-adding the NI. The trap is armed before modules load, hence the /sys/module
-# guard. lustre_rmmod alone suffices: it unloads the stack in dependency order and
-# drops LNet (its "lnetctl lnet unconfigure" is gated on "which", which the image
-# ships).
-function teardown_lnet() {
-  if [[ ! -d /sys/module/lnet ]]; then
-    echo "$(date -u) No Lustre kernel modules loaded; nothing to unload on teardown."
+client_dir=/run/azurelustre-csi
+module_dir=/sys/module
+client_probe=/app/readinessProbe.sh
+
+# Close the file description when the operation (including its child processes)
+# finishes. Never unlink the shared lock file, even after a successful unload.
+function try_client_lock() (
+  local mode="$1"
+  shift
+  flock "${mode}" -n -E 75 9 || return $?
+  "$@"
+) 9>>"${client_dir}/lustre-client.lock"
+
+# Credit each observed transition step once. A stuck exclusive owner, or a
+# marker left by a previous pod, must not keep an absent LNet alive forever.
+function check_loader_liveness() {
+  [[ ! -d "${module_dir}/lnet" ]] || return 0
+  local marker="${client_dir}/activation-incomplete" rc=0 progress previous=""
+  local sample="${loader_liveness_sample:-/run/azurelustre-loader-liveness}"
+  if [[ -f "${marker}" ]]; then
+    try_client_lock -s : || rc=$?
+    if [[ "${rc}" == 75 ]]; then
+      progress=$(stat -c '%y' -- "${marker}") || return 1
+      if [[ -f "${sample}" ]]; then IFS= read -r previous <"${sample}" || return 1; fi
+      if [[ "${progress}" != "${previous}" ]]; then
+        printf '%s\n' "${progress}" >"${sample}" || return 1
+        return 0
+      fi
+    elif [[ "${rc}" != 0 ]]; then
+      echo "Could not inspect the Lustre client lock for liveness (exit ${rc})." >&2
+      return 1
+    fi
+  fi
+  echo "LNet is absent and no new module replacement step was observed." >&2
+  return 1
+}
+
+function reconcile_running_client() {
+  [[ ! -e "${client_dir}/activation-incomplete" ]] || return 0
+  reconcile_lnet
+}
+
+function stack_loaded() {
+  local module
+  for module in lustre mgc ptlrpc obdclass ksocklnd lnet libcfs; do
+    [[ ! -d "${module_dir}/${module}" ]] || return 0
+  done
+  return 1
+}
+
+# The loader's mount table is not the node's. Use kernel references and Lustre
+# devices: even after the last unmount returns they can remain busy for seconds.
+function client_idle() {
+  local devices
+  if [[ -d "${module_dir}/lustre" && "$(lustre_module_refcnt)" != 0 ]]; then return 1; fi
+  if [[ -d "${module_dir}/obdclass" ]]; then
+    devices=$(timeout -k 1 2 lctl dl) || { echo "Cannot confirm Lustre devices are idle."; return 1; }
+    [[ -z "${devices//[[:space:]]/}" ]] || return 1
+  fi
+  return 0
+}
+
+function target_prepared() {
+  local version module
+  version=$(modinfo -F version lustre) && [[ "${version}" == "$(wanted_module_version)" ]] || return 1
+  for module in lnet ksocklnd mgc lustre; do
+    modprobe --show-depends "${module}" >/dev/null || return 1
+  done
+}
+
+function unload_client() {
+  : >"${client_dir}/activation-incomplete" || return 1
+  timeout -k 1 "$1" lustre_rmmod && ! stack_loaded
+}
+
+# Changes the stack under the exclusive lock, then verifies it under a shared
+# lock. If interrupted after the marker is created, retry only the target build.
+function activate_client() {
+  local loaded wanted
+  loaded=$(loaded_lustre_version) || return 1
+  wanted=$(wanted_module_version)
+  if [[ "${loaded}" == "${wanted}" && ! -e "${client_dir}/activation-incomplete" ]]; then
+    if [[ "$1" == startup ]]; then load_lnet || return 1; fi
     return 0
   fi
-
-  echo "$(date -u) Unloading Lustre client kernel modules on teardown."
-  if timeout 15 lustre_rmmod; then
-    echo "$(date -u) Lustre client kernel modules unloaded on teardown."
-  else
-    echo "$(date -u) WARNING: Lustre kernel modules could not be unloaded and remain loaded on this node, most likely because a Lustre filesystem is still mounted."
+  if [[ "${loaded}" != "${wanted}" ]] && stack_loaded && ! client_idle; then return 75; fi
+  target_prepared || { echo "Target Lustre modules for ${wanted} are not ready; leaving the running stack alone."; return 1; }
+  if [[ "${loaded}" != "${wanted}" ]] && stack_loaded; then
+    unload_client 15 || { echo "Could not finish unloading Lustre; the loader will retry."; return 1; }
   fi
+  : >"${client_dir}/activation-incomplete" || return 1
+  load_lnet || { echo "Could not load and configure Lustre ${wanted}; the loader will retry."; return 1; }
+
+  # Conversion is not atomic. Recheck what we are verifying after taking
+  # the shared lock. The marker still blocks fresh mounts, but not unmounts.
+  flock -s -n -E 75 9 || return $?
+  if [[ ! -e "${client_dir}/activation-incomplete" || "$(loaded_lustre_version)" != "${wanted}" ]]; then
+    echo "Lustre activation state changed before verifying ${wanted}; the loader will retry."
+    return 1
+  fi
+  # The parent owns the lock; a probe subprocess must not keep it alive.
+  timeout -k 1s 10s "${client_probe}" --locked 9>&- || {
+    echo "Lustre ${wanted} health check failed (exit $?, 10s timeout); the loader will retry."
+    return 1
+  }
+  rm -f -- "${client_dir}/activation-incomplete" || return 1
+  echo "$(date -u) Activated and verified Lustre client ${wanted}."
+}
+
+function stop_idle_client() {
+  local remaining
+  stack_loaded || return 0
+  client_idle || return 75
+  remaining=$(( $1 - SECONDS ))
+  (( remaining > 0 )) || return 75
+  unload_client "${remaining}" || return 75
+  echo "$(date -u) Verified local Lustre module removal on teardown."
+}
+
+function teardown_lnet() {
+  local deadline=$((SECONDS + 15)) rc
+  while (( SECONDS < deadline )); do
+    if try_client_lock -x stop_idle_client "${deadline}"; then return 0; else rc=$?; fi
+    [[ "${rc}" == 75 ]] || break
+    sleep 0.25
+  done
+  echo "$(date -u) WARNING: local Lustre teardown did not complete; client=$(loaded_lustre_version), references=$(lustre_module_refcnt)."
 }
 
 # ---- OS / environment helpers ----
@@ -244,16 +348,16 @@ function wanted_module_version() {
 # when no module is loaded. sysfs is the only source available before the client
 # package (and therefore lctl) is installed.
 function loaded_lustre_version() {
-  if [[ -r /sys/module/lustre/version ]]; then
-    cat /sys/module/lustre/version
+  if [[ -r "${module_dir}/lustre/version" ]]; then
+    cat "${module_dir}/lustre/version"
   fi
 }
 
 # lustre_module_refcnt prints the running lustre module's reference count, or
 # "unknown". Non-zero is why the kernel refuses to unload the module.
 function lustre_module_refcnt() {
-  if [[ -r /sys/module/lustre/refcnt ]]; then
-    cat /sys/module/lustre/refcnt
+  if [[ -r "${module_dir}/lustre/refcnt" ]]; then
+    cat "${module_dir}/lustre/refcnt"
   else
     echo "unknown"
   fi
@@ -269,7 +373,7 @@ function check_loaded_module_version() {
   if [[ -z "${loaded}" ]]; then
     echo "$(date -u) WARNING: cannot read /sys/module/lustre/version, so the running Lustre client version cannot be confirmed."
   elif [[ "${loaded}" != "${wanted}" ]]; then
-    echo "$(date -u) WARNING: the Lustre client upgrade did not take effect on this node. The running kernel module is ${loaded}, but this driver installed ${wanted}, most likely because a Lustre filesystem was still mounted when the previous node pod shut down. Mounts on this node continue to use ${loaded}."
+    echo "$(date -u) WARNING: Lustre update pending: loaded ${loaded}, target ${wanted}. Mounts keep using ${loaded}; the loader retries when idle."
   else
     echo "$(date -u) Running Lustre kernel module version ${loaded} matches the installed client."
   fi
@@ -418,28 +522,13 @@ function install_pkg() {
   fi
 }
 
-# evict_old_lustre is the loader's on-failure hook: it removes existing Lustre
-# client packages so a retry can install cleanly, and unloads the running
-# modules only when their version differs from the one being installed. The
-# driver never calls this -- the modules belong to the kernel and were loaded by
-# the loader sidecar.
+# Package recovery must not initiate an unprepared module switch.
 function evict_old_lustre() {
   local -a existing_pkgs=()
   local existing_versions=""
-  local loaded
-  echo "$(date -u) Will try removing existing versions"
-  # Unloading is destructive and the install may have failed for a reason that
-  # has nothing to do with the modules (an unreachable repo, say), so a module
-  # that already matches the requested version is left running.
-  loaded="$(loaded_lustre_version)"
-  if [[ -z "${loaded}" ]]; then
-    echo "$(date -u) No Lustre kernel module is loaded; nothing to unload."
-  elif [[ "${loaded}" == "$(wanted_module_version)" ]]; then
-    echo "$(date -u) Loaded Lustre kernel module ${loaded} already matches the requested version; leaving it loaded."
-  elif ! type lustre_rmmod >/dev/null 2>&1; then
-    echo "$(date -u) WARNING: loaded Lustre kernel module ${loaded} does not match the requested version, but lustre_rmmod is not installed so it cannot be unloaded; the old client will keep running."
-  elif ! lustre_rmmod; then
-    echo "$(date -u) WARNING: could not unload Lustre kernel module ${loaded} (module refcnt $(lustre_module_refcnt)); the old client will keep running."
+  if stack_loaded; then
+    echo "$(date -u) Preserving the resident Lustre stack and its packages during installation retries."
+    return 0
   fi
   if [[ "${osFamily}" == "azurelinux" ]]; then
     mapfile -t existing_pkgs < <(rpm -qa '*lustre-client*' 2>/dev/null || true)
@@ -484,10 +573,10 @@ function retry_install() {
     fi
     tries=$((tries - 1))
     echo "$(date -u) Error installing Lustre client packages. Tries left: ${tries}."
-    if [[ -n "${on_failure}" ]]; then
-      "${on_failure}"
-    fi
     if [[ tries -gt 0 ]]; then
+      if [[ -n "${on_failure}" ]]; then
+        "${on_failure}"
+      fi
       sleep "${sleep_before_retry}"
       sleep_before_retry=$((sleep_before_retry * 2))
     fi
@@ -544,28 +633,31 @@ function exec_csi_driver() {
 # reconciles LNet configuration for the life of the pod. It never execs the
 # CSI driver.
 function run_loader() {
+  local phase=startup rc
+  # Never coordinate against a private container file with the same name.
+  mountpoint -q "${client_dir}" || { echo "Missing node client state volume at ${client_dir}."; return 1; }
   install_lustre_client "full"
-
-  # Upgrade the startup termination handler (which only exits) to one that also
-  # unloads the kernel modules, now that this sidecar owns them. Set BEFORE
-  # load_lnet so a SIGTERM during module load unloads cleanly too.
-  trap 'echo "$(date -u) Termination signal received; unloading LNet and exiting."; teardown_lnet || true; exit 0' TERM INT
-  load_lnet
-  check_loaded_module_version
-  echo "$(date -u) Loader ready; entering LNet reconcile loop (interval ${RECONCILE_INTERVAL_SECONDS}s)."
-  # Quiet xtrace for the steady-state loop; reconcile_lnet logs one line per
-  # cycle and full detail only when it actually repairs.
+  trap 'trap "" TERM INT; echo "$(date -u) Checking for idle Lustre modules on termination."; teardown_lnet; exit 0' TERM INT
+  if [[ -d /sys/module/lustre ]]; then check_loaded_module_version; fi
   set +o xtrace
   while true; do
-    # Background the sleep and wait on it: bash defers a trap until the current
-    # foreground command returns, so a bare "sleep" would delay the trap (and
-    # thus teardown) by up to one interval. A signal interrupts "wait"
-    # immediately, runs the trap, and exits in well under a second.
+    if [[ "${phase}" == startup || -e "${client_dir}/activation-incomplete" ||
+          "$(loaded_lustre_version)" != "$(wanted_module_version)" ]]; then
+      if try_client_lock -x activate_client "${phase}"; then
+        phase=running
+      else
+        rc=$?
+        if [[ "${rc}" != 75 ]]; then echo "$(date -u) Lustre activation failed (${rc}); will retry."; fi
+      fi
+    fi
+    if try_client_lock -s reconcile_running_client; then :; else
+      rc=$?
+      if [[ "${rc}" != 75 ]]; then echo "$(date -u) LNet reconciliation did not complete this cycle; will retry."; fi
+    fi
+    # wait is interrupted by TERM; a foreground sleep would delay teardown.
     sleep "${RECONCILE_INTERVAL_SECONDS}" &
     wait $! || true
-    reconcile_lnet || echo "$(date -u) LNet reconciliation did not complete this cycle; will retry in ${RECONCILE_INTERVAL_SECONDS}s."
   done
-  # Not reached.
 }
 
 # run_driver installs only the kernel-agnostic userspace utils, then execs the
@@ -586,6 +678,11 @@ function main() {
   set -o errexit
   set -o pipefail
   set -o nounset
+
+  if [[ "${1:-}" == --loader-live ]]; then
+    check_loader_liveness
+    return
+  fi
 
   # PID 1 needs an explicit startup termination handler. The loader replaces it
   # with module teardown only after installation, when it owns those modules.

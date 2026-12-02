@@ -40,6 +40,45 @@ Steps 1 through 4 below release driver `vX.Y.Z`. Steps 5 and 6 independently
 publish chart/extension `A.B.C` and select which driver image family it deploys.
 Use `A.B.C` for chart steps and `vX.Y.Z` for driver steps.
 
+### Choose the chart and extension version
+
+The **chart/extension major** is the opt-in boundary for an incompatible
+Lustre client change. Bumping only the CSI Git tag or driver image version
+does not protect users from an automatic extension update.
+
+- **Patch** for backward-compatible fixes, including client security fixes.
+- **Minor** for backward-compatible features. A new client build or a kmod
+  rebuilt for a new Linux kernel does not, by itself, require a major release.
+- **Major** if the new driver or userspace **requires a capability that a
+  still-loaded module does not have**, even if ordinary mounts still work.
+  The driver and the required module must then be upgraded together on each
+  node. A feature can ship as a minor only if the driver can safely run
+  without that capability until the new module is active, preserving all
+  previously supported behavior.
+- A **major** is also required if the new release cannot safely serve existing
+  and new mounts with a supported resident module, or if migration requires
+  stopping workloads or a clean driver install. Do not publish these changes
+  as minor or patch updates, even for an urgent fix or a `0.x` release.
+  Document how to migrate and verify the required module is loaded before
+  resuming affected workloads. Preserve data and the uninstall safeguards.
+
+For minor and patch releases, qualify driver and userspace changes against
+the supported modules that can remain loaded across skipped releases, not
+just the previous release's target. This applies even when the release does
+not change the packaged module. Exercise any changed driver operation with
+the old module still loaded. Verify ongoing I/O and a new mount and unmount
+while the old client is busy. If the target module changed, also verify
+activation and a fresh mount after the node becomes idle. Validate reverse
+skew if promising an in-place rollback. If compatibility is unknown, do not
+promote as compatible.
+For a major migration, verify that an auto-updating instance on the old major
+stays there until the operator explicitly selects the new major. Test that
+opt-in migration before promotion.
+
+See [AKS extension update modes](charts/README.md#aks-extension-update-modes)
+for how users select an update policy. Release trains control availability;
+they are not a substitute for choosing the correct major.
+
 ## Branch and documentation model
 
 The `latest` image tag identifies unreleased builds from `development`.
@@ -313,8 +352,9 @@ The extension chart may be published only after every required driver flavor is
 available in MCR. In `Avere-laaso-clients`, open a reviewed PR that updates
 `pipelines/extension/ev2_extension_version_rollout.yml`:
 
-- Select a new, unused chart version `A.B.C`. This is also the AKS extension
-  version; it is not derived from driver version `vX.Y.Z`.
+- Select a new, unused chart version `A.B.C` using the
+  [client compatibility rule](#choose-the-chart-and-extension-version).
+  This is also the AKS extension version; it is not derived from `vX.Y.Z`.
 - Set `chartGitRef` to the full commit SHA referenced by the stable `vX.Y.Z`
   tag. Do not use a branch or moving tag.
 - Set the `driverImageVersion` default to `vX.Y.Z`.

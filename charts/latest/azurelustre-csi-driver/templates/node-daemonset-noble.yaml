@@ -85,9 +85,8 @@ spec:
             failureThreshold: 5
             exec:
               command:
-                - /bin/sh
-                - -c
-                - "test -d /sys/module/lnet"
+                - /app/entrypoint.sh
+                - --loader-live
             initialDelaySeconds: 60
             timeoutSeconds: 10
             periodSeconds: 30
@@ -99,6 +98,8 @@ spec:
             - name: CLIENT_SHA_SUFFIX
               value: {{ .Values.node.noble.lustreClient.shaSuffix | quote }}
           volumeMounts:
+            - mountPath: /run/azurelustre-csi
+              name: client-state-dir
             - mountPath: {{ .Values.paths.dev }}
               name: host-dev
             - mountPath: /etc/host-os-release
@@ -230,6 +231,8 @@ spec:
               readOnly: true
             - mountPath: /csi
               name: socket-dir
+            - mountPath: /run/azurelustre-csi
+              name: client-state-dir
             - mountPath: {{ .Values.paths.kubelet }}/
               name: mountpoint-dir
               mountPropagation: Bidirectional
@@ -269,6 +272,10 @@ spec:
             path: {{ .Values.paths.kubelet }}/plugins/{{ .Values.csidriver.name }}
             type: DirectoryOrCreate
           name: socket-dir
+        - hostPath:
+            path: {{ .Values.paths.clientState | quote }}
+            type: DirectoryOrCreate
+          name: client-state-dir
         - hostPath:
             path: {{ .Values.paths.kubelet }}/plugins_registry/
             type: Directory
