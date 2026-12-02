@@ -308,13 +308,14 @@ kubectl exec -n kube-system <pod-name> -c lustre-loader -- lnetctl ping <nid>
 
 ### Teardown behavior (SIGTERM and termination)
 
-After package setup, the built-in loader uses a 15-second shutdown budget to
+After installing userspace and claiming the mount generation, the built-in
+loader uses a 15-second shutdown budget to
 check for an idle client and attempt a normal unload. A successful CSI unmount
 does not prove local teardown has finished: Lustre can still have module
 references and client devices. The loader releases its lock between attempts.
 It does not force module removal or hold up VM retirement. Module absence
-is a local observation, not a server acknowledgement. During package
-installation or abrupt node loss the shutdown handler may not run.
+is a local observation, not a server acknowledgement. Before it claims the
+generation or on abrupt node loss, the loader may not be able to clean up.
 
 ### Check loaded client versions
 
@@ -326,36 +327,32 @@ The CSI `Probe` RPC establishes that the driver is responding; it does not
 verify that the kernel client is ready for new mounts or matches the target.
 
 ```sh
-ns=kube-system
-printf 'NODE\tLOADED\tTARGET\tSTATUS\n'
+ns=kube-system  # Set this to the driver installation namespace.
+printf 'NODE\tREADY\tLOADED\tTARGET\tSTATUS\n'
 kubectl get pods -n "$ns" -l app=csi-azurelustre-node \
   -o 'custom-columns=NODE:.spec.nodeName,POD:.metadata.name,READY:.status.conditions[?(@.type=="Ready")].status' --no-headers |
 while read -r node pod ready; do
-  printf '%s\t' "$node"
-  kubectl exec -n "$ns" "$pod" -c lustre-loader -- bash -c '
-    target="${LUSTRE_VERSION}_${CLIENT_SHA_SUFFIX//-/_}"
-    loaded=$(cat /sys/module/lustre/version 2>/dev/null) || loaded=unknown
-    status=pending
-    if [[ "$1" != True || "$loaded" == unknown || -e /run/azurelustre-csi/activation-incomplete ]]; then status=unknown
-    elif [[ "$loaded" == "$target" ]]; then status=current; fi
-    printf "%s\t%s\t%s\n" "$loaded" "$target" "$status"
-  ' -- "$ready" || printf 'unknown\tunknown\tunknown\n'
+  printf '%s\t%s\t' "$node" "$ready"
+  # Older images do not recognize --client-status. Never run their entrypoint as a diagnostic.
+  kubectl exec -n "$ns" "$pod" -c lustre-loader -- sh -ec '
+    grep -q "^function report_client_status()" /app/entrypoint.sh
+    exec /app/entrypoint.sh --client-status
+  ' || printf 'unknown\tunknown\tunknown\n'
 done
 ```
 
-**Pending update: the old client is still serving workloads.** On a compatible
-upgrade, `pending` means the loaded build differs from the target. Existing
-pods keep doing I/O, and new pods can mount and unmount using the loaded client.
-A node with a permanent mount can stay `pending` indefinitely; the new build
-and its fixes are not active there.
+The columns describe the running pod and its local kernel, not service health
+across the cluster. `current` means the complete target is loaded; check
+`READY` separately. For any other status:
 
-**Blocked startup is different from a pending update.** If `lustre-loader`
-logs `Lustre node startup blocked`, the incoming driver cannot claim the
-mount state left on this node. Its CSI socket is not started. The table above
-reports `unknown` for a node pod that is not Ready, even if the builds match. Read the
-recorded and required generations in the loader logs, and follow the
-[upgrade or recovery procedure](./upgrade-csi-driver.md). Do not remove or
-edit `mount-state-generation`.
+| Status | What to do |
+| --- | --- |
+| `target-not-prepared` | The replacement modules aren't ready in this loader. Keep healthy workloads running. Check loader installation logs and package availability for this kernel; moving pods won't fix a missing package. |
+| `waiting-for-idle` | The replacement is prepared. A kernel reference or local client device still exists. Do nothing for an ordinary update. For an urgent fix, relocate consumers on this node and wait for local cleanup. |
+| `ready-to-activate` | The target is prepared and the client was idle when checked. Let the loader run its next check; a new mount may arrive first. |
+| `changing`, `activation-incomplete`, `awaiting-verification` | The loader holds the lock for a change, has not finished activation, or has loaded the target but has not finished verification. Retry the check and consult the loader logs if it persists. Do not remove the marker. |
+| `generation-mismatch(recorded/required)` | This loader has not claimed the node. If the startup log says the client is busy or cannot be proven idle, keep the old driver available for cleanup and follow the [recovery procedure](./upgrade-csi-driver.md). Do not edit the stamp. |
+| `usage-unknown`, `unknown` | Could not safely establish client use or obtain a status snapshot. Check the node pod, image version, and loader logs; this is not a reason to drain it. |
 
 **Switch in progress: a pod requesting a mount may have to wait.** The loader
 starts replacing a running client only after the last mount and local Lustre
@@ -364,8 +361,7 @@ modules and LNet. Once those changes are done, unmounts can proceed. New
 mounts get a retryable error until the final health check succeeds; kubelet
 retries them without the user having to recreate the pod.
 
-The check reports `unknown` if activation is incomplete or it cannot read the
-loaded version. If the loader's final health check fails or exceeds 10 seconds,
+If the loader's final health check fails or exceeds 10 seconds,
 it leaves the marker in place and tries again on its next pass. If new mounts
 keep retrying, check the loader logs for a package, module load or LNet error
 and restore a working target build if needed. The loader does not fetch an old

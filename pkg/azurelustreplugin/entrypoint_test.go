@@ -144,6 +144,51 @@ try_client_lock -x activate_client startup
 `)
 }
 
+func TestClientStatusDistinguishesPackageUseAndVerification(t *testing.T) {
+	loaderFixture(t)(`
+detect_os_family() { echo "The status command must not run host setup" >&2; exit 1; }
+expect_status() {
+  local actual expected
+  actual=$(main --client-status)
+  printf -v expected '%s\t%s\t%s' "$1" "$(wanted_module_version)" "$2"
+  [[ "$actual" == "$expected" ]] || { echo "expected '$expected', received '$actual'" >&2; return 1; }
+}
+lock="$client_dir/lustre-client.lock"
+if (main --client-status); then exit 1; fi
+[[ ! -e "$lock" ]]
+: >"$lock"
+echo 1 >"$module_dir/lustre/refcnt"
+rm -- "$ROOT/package"
+expect_status old target-not-prepared
+wanted_module_version >"$ROOT/package"
+expect_status old waiting-for-idle
+echo unknown >"$module_dir/lustre/refcnt"
+expect_status old usage-unknown
+echo 0 >"$module_dir/lustre/refcnt"
+echo 'UP osc disconnecting' >"$ROOT/devices"
+expect_status old waiting-for-idle
+rm -- "$ROOT/devices"
+expect_status old usage-unknown
+: >"$ROOT/devices"
+expect_status old ready-to-activate
+: >"$client_dir/activation-incomplete"
+expect_status old activation-incomplete
+wanted_module_version >"$module_dir/lustre/version"
+rm -- "$ROOT/package"
+expect_status "$(wanted_module_version)" awaiting-verification
+[[ -f "$client_dir/activation-incomplete" ]]
+rm -- "$client_dir/activation-incomplete"
+expect_status "$(wanted_module_version)" current
+rm -- "$client_dir/mount-state-generation"
+expect_status "$(wanted_module_version)" 'generation-mismatch(unrecorded/1)'
+echo 2 >"$client_dir/mount-state-generation"
+expect_status "$(wanted_module_version)" 'generation-mismatch(2/1)'
+exec 8<"$lock"; flock -xn 8
+expect_status unknown changing
+[[ "$(recorded_mount_generation)" == 2 && ! -s "$ROOT/actions" ]]
+`)
+}
+
 func TestLoaderGenerationSurvivesRestartAndPermitsCompatibleBusyClient(t *testing.T) {
 	run := loaderFixture(t)
 	run(`

@@ -16,12 +16,13 @@ and CSI driver name:
 existing **and new** mounts with its loaded Lustre client. If the replacement
 kernel package is missing but the userspace tools install and the resident
 client is healthy, keep workloads running: the loader retries the package
-without blocking mounts. It switches once the target is available and the last
-mount and local Lustre cleanup finish. A cold node with no loaded client still
+without blocking mounts. It switches when it observes the target is prepared
+and the client is idle after the last unmount and local cleanup. A cold node with no loaded client still
 needs the kernel package to mount. A permanent mount can keep the old build
 running indefinitely.
-For an urgent fix, relocate or stop consumers on the affected node and
-[check the loaded build](./csi-debug.md#check-loaded-client-versions).
+For an urgent fix, [check the reason on each node](./csi-debug.md#check-loaded-client-versions)
+first. Moving workloads can help a node waiting for the last mount; it cannot
+make a missing package available.
 A completed rollout is not proof the fix is active.
 
 **Incompatible mount state:** At startup the loader checks
@@ -69,7 +70,7 @@ mounts during recovery and then rely on an earlier stamp to identify them.
 
 Use this runbook when an application has stopped but its kubelet mount target
 remains, and the node driver that created it has been removed. **Do not use it
-for a healthy `pending` node.** First try normal cleanup: if the original
+for a healthy node still serving a compatible client.** First try normal cleanup: if the original
 driver is still serving, or the new release explicitly supports cleaning up
 that layout, let kubelet retry `NodeUnpublishVolume`. Do not replace a working
 cleanup endpoint.

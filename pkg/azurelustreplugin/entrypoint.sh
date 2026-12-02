@@ -205,11 +205,16 @@ function stack_loaded() {
 
 # The loader's mount table is not the node's. Use kernel references and Lustre
 # devices: even after the last unmount returns they can remain busy for seconds.
+# Return 1 for observed use, 2 when the observation itself failed.
 function client_idle() {
-  local devices
-  if [[ -d "${module_dir}/lustre" && "$(lustre_module_refcnt)" != 0 ]]; then return 1; fi
+  local refs devices
+  [[ -r "${module_dir}" && -x "${module_dir}" ]] || return 2
+  if [[ -d "${module_dir}/lustre" ]]; then
+    refs=$(lustre_module_refcnt) && [[ "${refs}" =~ ^[0-9]+$ ]] || return 2
+    [[ "${refs}" == 0 ]] || return 1
+  fi
   if [[ -d "${module_dir}/obdclass" ]]; then
-    devices=$(timeout -k 1 2 lctl dl) || { echo "Cannot confirm Lustre devices are idle."; return 1; }
+    devices=$(timeout -k 1 2 lctl dl) || { echo "Cannot confirm Lustre devices are idle." >&2; return 2; }
     [[ -z "${devices//[[:space:]]/}" ]] || return 1
   fi
   return 0
@@ -263,6 +268,35 @@ function target_loaded() {
     [[ -d "${module_dir}/${module}" ]] || return 1
   done
 }
+
+# Inspect only: do not create the lock, install packages, or run network repair.
+function report_client_status() (
+  local loaded wanted recorded state rc
+  wanted=$(wanted_module_version)
+  exec 9<"${client_dir}/lustre-client.lock" || return 1
+  flock -sn -E 75 9 || {
+    rc=$?
+    [[ "${rc}" == 75 ]] || return "${rc}"
+    printf 'unknown\t%s\tchanging\n' "${wanted}"; return 0
+  }
+  recorded=$(recorded_mount_generation) || return 1
+  loaded=$(loaded_lustre_version) || return 1
+  if [[ "${recorded}" != "${mount_state_generation}" ]]; then
+    state="generation-mismatch(${recorded}/${mount_state_generation})"
+  elif [[ -e "${client_dir}/activation-incomplete" ]]; then
+    if target_loaded; then state=awaiting-verification; else state=activation-incomplete; fi
+  elif target_loaded; then
+    state=current
+  elif ! target_prepared; then
+    state=target-not-prepared
+  elif client_idle; then
+    state=ready-to-activate
+  else
+    rc=$?
+    if [[ "${rc}" == 1 ]]; then state=waiting-for-idle; else state=usage-unknown; fi
+  fi
+  printf '%s\t%s\t%s\n' "${loaded:-none}" "${wanted}" "${state}"
+)
 
 # Called under a shared lock, both immediately after loading and after a restart.
 function verify_activation() {
@@ -428,7 +462,7 @@ function check_loaded_module_version() {
   if [[ -z "${loaded}" ]]; then
     echo "$(date -u) WARNING: cannot read /sys/module/lustre/version, so the running Lustre client version cannot be confirmed."
   elif [[ "${loaded}" != "${wanted}" ]]; then
-    echo "$(date -u) WARNING: Lustre update pending: loaded ${loaded}, target ${wanted}. Mounts keep using ${loaded}; the loader retries when idle."
+    echo "$(date -u) WARNING: Lustre update pending: loaded ${loaded}, target ${wanted}. Mounts keep using ${loaded}; use --client-status before relocating workloads."
   else
     echo "$(date -u) Running Lustre kernel module version ${loaded} matches the target."
   fi
@@ -765,6 +799,10 @@ function main() {
   if [[ "${1:-}" == --check-mount-generation ]]; then
     # The kubelet probe already holds the shared lock.
     check_mount_generation
+    return
+  fi
+  if [[ "${1:-}" == --client-status ]]; then
+    report_client_status
     return
   fi
 

@@ -69,8 +69,9 @@ at runtime via the `AZURELUSTRE_CSI_ROLE` environment variable:
    until the generation matches and the client and LNet are healthy. A
    compatible loaded client can pass this probe with userspace installed
    even if the replacement kernel package is unavailable. The loader retries
-   that package and leaves the working stack in place. After package setup,
-   termination attempts a best-effort idle unload; it never forces removal.
+   that package and leaves the working stack in place. Once it has userspace
+   and has claimed the generation, it attempts a normal idle unload on
+   termination, even while waiting for the replacement package.
 2. **`azurelustre`** — the CSI driver (`AZURELUSTRE_CSI_ROLE=driver`). Installs
    only the kernel-agnostic userspace tools, then serves the CSI gRPC socket.
 3. **`liveness-probe`** and **`node-driver-registrar`** — the standard
