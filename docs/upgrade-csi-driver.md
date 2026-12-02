@@ -32,6 +32,22 @@ the kernel module are separate steps.
   A read-only archive mounted around the clock can keep that worker on the
   old build indefinitely. Other workers update independently.
 
+The node drivers share one Lease, `csi-azurelustre-client-upgrade`, in the
+installation namespace. Only one voluntary replacement of a healthy running
+client can be in progress across all OS flavors. While waiting, a worker
+continues to serve its compatible client. No worker is cordoned. Cold startup,
+pod rollouts, and unrelated node or package failures are not counted as upgrades.
+A failed switch holds its slot until the loader verifies recovery; a TTL or a
+pod restart is not evidence that a module switch finished.
+
+Inspect `.spec.holderIdentity` on that Lease for the node name, Node UID, boot
+ID and attempt ID. On a new boot of the same Node the restarted driver can
+release its old claim. If a holder is permanently lost, confirm its machine
+has been retired and cannot resume before an administrator clears that exact
+claim. Never delete or reset a live holder to expedite an upgrade. Installations
+supplying their own RBAC must allow the node ServiceAccount to `get` and
+`update` this named Lease; the loader does not receive API credentials.
+
 A completed rollout means the driver pods have updated, **not** that every
 worker is running a kernel fix. For a time-sensitive fix,
 [verify the loaded build on each worker](#verify-an-upgrade).
@@ -182,6 +198,7 @@ or `kubectl edit` to update a Helm or extension installation.
 | `waiting-for-idle` | The replacement is ready. For an ordinary update, let workloads finish naturally. For an urgent fix, move or stop Lustre consumers on **that worker**, prevent new consumers there, and wait for local cleanup. Confirm `current` before resuming them. |
 | `target-not-prepared` | The replacement modules are not ready. Check the `lustre-loader` logs and package availability for the node's running kernel. The loader retries; draining cannot supply a missing package. |
 | `ready-to-activate` | The target is prepared and the node was idle when checked. Let the loader run its next check; a new mount may have arrived in the meantime. |
+| `waiting-for-lease` | The target is prepared. The node driver is waiting for the shared switch slot; a healthy resident client continues to serve. |
 | `changing` or `awaiting-verification` | The loader is changing the stack or verifying the target. Kubelet retries new mounts. Check again; if this persists, inspect the loader logs for module or LNet errors. |
 | `activation-incomplete` | An interrupted or failed switch has not finished. The loader retries the target, not the old package. Fix the reported load or health-check error; do not clear the marker or force an unload. |
 | `generation-mismatch(recorded/required)` | The loader has not established that this driver can take over the node's mounts. See [blocked startup and stranded mounts](#recover-a-stranded-mount-on-one-node). |

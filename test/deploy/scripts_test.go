@@ -131,14 +131,14 @@ func TestNamespaceGuards(t *testing.T) {
 						require.NotContains(t, string(mutations), "namespace: kube-system")
 					}
 					if script == "install" {
-						applies := 9
+						applies := 10
 						require.NotContains(t, string(mutations), "delete -n "+namespace+" deployment csi-azurelustre-controller")
 						if tt.defaultNS {
-							applies = 8
+							applies = 9
 						}
 						require.Equal(t, applies, strings.Count(string(mutations), "apply -f -\n"))
 					} else {
-						require.Equal(t, 8, strings.Count(string(mutations), "delete -f - --ignore-not-found\n"))
+						require.Equal(t, 9, strings.Count(string(mutations), "delete -f - --ignore-not-found\n"))
 					}
 				})
 			}

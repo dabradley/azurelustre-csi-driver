@@ -203,6 +203,72 @@ function stack_loaded() {
   return 1
 }
 
+function write_switch_request() {
+  printf '%s\n' "$1" >"${client_dir}/switch-request.tmp" &&
+    mv -fT -- "${client_dir}/switch-request.tmp" "${client_dir}/switch-request"
+}
+
+function switch_reply_matches() {
+  [[ -f "${client_dir}/switch-reply" && "$(<"${client_dir}/switch-reply")" == "$1" ]]
+}
+
+# Called under the local client lock. The node driver, not the privileged
+# loader, uses its existing Kubernetes credentials to acknowledge this request.
+function request_switch_slot() {
+  local request="" boot id
+  boot=$(</proc/sys/kernel/random/boot_id) || return 1
+  if [[ -f "${client_dir}/switch-request" ]]; then request=$(<"${client_dir}/switch-request"); fi
+  case "${request}" in
+    "claim ${boot} "*) ;;
+    "done ${boot} "*) switch_reply_matches "${request}" || return 75; request="" ;;
+    "") ;;
+    *) echo "Unexpected or previous-boot Lustre switch request: ${request}" >&2; return 1 ;;
+  esac
+  if [[ -z "${request}" ]]; then
+    id=$(</proc/sys/kernel/random/uuid) || return 1
+    request="claim ${boot} ${id}"
+    write_switch_request "${request}" || return 1
+  fi
+  if ! switch_reply_matches "${request}"; then
+    echo "Waiting for the node driver to acquire the client upgrade Lease."
+    return 75
+  fi
+}
+
+function finish_switch_slot() {
+  local request
+  [[ -f "${client_dir}/switch-request" ]] || return 0
+  request=$(<"${client_dir}/switch-request")
+  if [[ "${request}" == "claim "* ]] && switch_reply_matches "${request}"; then
+    write_switch_request "done ${request#claim }"
+  fi
+}
+
+function release_unused_slot() {
+  [[ -f "${client_dir}/switch-request" && ! -e "${client_dir}/activation-incomplete" ]] || return 0
+  local request
+  request=$(<"${client_dir}/switch-request")
+  if [[ "${request}" == "done "* ]]; then
+    if switch_reply_matches "${request}"; then rm -f -- "${client_dir}/switch-request" "${client_dir}/switch-reply"; fi
+    return
+  fi
+  if target_loaded || ! target_prepared || ! client_idle; then finish_switch_slot; fi
+}
+
+function initialize_switch_slot() {
+  local action previous id boot
+  if [[ -f "${client_dir}/switch-request" ]]; then
+    read -r action previous id <"${client_dir}/switch-request" || return 1
+    boot=$(</proc/sys/kernel/random/boot_id) || return 1
+    if [[ ! "${action}" =~ ^(claim|done)$ || ! "${previous}" =~ ^[[:xdigit:]-]{36}$ || ! "${id}" =~ ^[[:xdigit:]-]{36}$ ]]; then
+      echo "Invalid local Lustre switch request; refusing to discard it." >&2
+      return 1
+    fi
+    if [[ "${previous}" != "${boot}" ]]; then rm -f -- "${client_dir}/switch-request" "${client_dir}/switch-reply" || return 1; fi
+  fi
+  if [[ ! -e "${client_dir}/activation-incomplete" ]]; then rm -f -- "${client_dir}/switch-reply"; fi
+}
+
 # The loader's mount table is not the node's. Use kernel references and Lustre
 # devices: even after the last unmount returns they can remain busy for seconds.
 # Return 1 for observed use, 2 when the observation itself failed.
@@ -290,7 +356,11 @@ function report_client_status() (
   elif ! target_prepared; then
     state=target-not-prepared
   elif client_idle; then
-    state=ready-to-activate
+    if [[ -f "${client_dir}/switch-request" ]] && ! switch_reply_matches "$(<"${client_dir}/switch-request")"; then
+      state=waiting-for-lease
+    else
+      state=ready-to-activate
+    fi
   else
     rc=$?
     if [[ "${rc}" == 1 ]]; then state=waiting-for-idle; else state=usage-unknown; fi
@@ -311,6 +381,7 @@ function verify_activation() {
     return 1
   }
   rm -f -- "${client_dir}/activation-incomplete" || return 1
+  finish_switch_slot || return 1
   echo "$(date -u) Activated and verified Lustre client $(wanted_module_version)."
 }
 
@@ -327,14 +398,26 @@ function activate_client() {
   wanted=$(wanted_module_version)
   if [[ ! -e "${client_dir}/activation-incomplete" ]] && target_loaded; then
     if [[ "$1" == startup ]]; then load_lnet || return 1; fi
-    return 0
+    finish_switch_slot
+    return $?
   fi
-  if [[ "${loaded}" != "${wanted}" ]] && stack_loaded && ! client_idle; then return 75; fi
+  if [[ "${loaded}" != "${wanted}" ]] && stack_loaded && ! client_idle; then
+    if [[ ! -e "${client_dir}/activation-incomplete" ]]; then finish_switch_slot || return 1; fi
+    return 75
+  fi
   if ! target_loaded && ! target_prepared; then
     echo "Target Lustre modules for ${wanted} are not ready; leaving the running stack alone."
     return 1
   fi
   if [[ "${loaded}" != "${wanted}" ]] && stack_loaded; then
+    if [[ -n "${loaded}" && ! -e "${client_dir}/activation-incomplete" ]]; then
+      if ! timeout -k 1s 10s "${client_probe}" --locked 9>&-; then
+        finish_switch_slot || return 1
+        echo "Resident client is not healthy; not reserving the upgrade Lease." >&2
+        return 1
+      fi
+      request_switch_slot || return $?
+    fi
     unload_client 15 || { echo "Could not finish unloading Lustre; the loader will retry."; return 1; }
   fi
   : >"${client_dir}/activation-incomplete" || return 1
@@ -713,6 +796,12 @@ function exec_csi_driver() {
 
 function reconcile_and_wait() {
   local rc
+  if [[ -f "${client_dir}/switch-request" ]]; then
+    try_client_lock -x release_unused_slot || {
+      rc=$?
+      if [[ "${rc}" != 75 ]]; then echo "Could not release the unused client upgrade slot (exit ${rc})." >&2; fi
+    }
+  fi
   if try_client_lock -s reconcile_running_client; then :; else
     rc=$?
     if [[ "${rc}" != 75 ]]; then echo "$(date -u) LNet reconciliation did not complete this cycle; will retry."; fi
@@ -745,6 +834,7 @@ function run_loader() {
   local phase=startup rc have_kernel_package=false
   # Never coordinate against a private container file with the same name.
   mountpoint -q "${client_dir}" || { echo "Missing node client state volume at ${client_dir}."; return 1; }
+  until try_client_lock -x initialize_switch_slot; do sleep "${RECONCILE_INTERVAL_SECONDS}"; done
   if [[ -d "${module_dir}/lustre" ]]; then
     install_lustre_client "utils"
   else

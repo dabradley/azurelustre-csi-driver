@@ -50,7 +50,8 @@ for m in lustre mgc obdclass ksocklnd lnet; do
   if [[ "$m" == lnet && -e "$ROOT/leave-lnet" ]]; then continue; fi
   [[ ! -d "$ROOT/sys/$m" ]] || rmdir -- "$ROOT/sys/$m"
 done`,
-		"probe": `[[ "$1" == --locked && -f "$ROOT/state/activation-incomplete" ]]
+		"probe": `[[ "$1" == --locked ]]
+if [[ ! -f "$ROOT/state/activation-incomplete" ]]; then exit 0; fi
 echo health >>"$ROOT/actions"
 [[ ! -e "$ROOT/fail-health" ]]`,
 	} {
@@ -67,6 +68,7 @@ module_dir=$ROOT/sys
 client_probe=$ROOT/bin/probe
 LUSTRE_VERSION=2.17.0
 CLIENT_SHA_SUFFIX=28-gnew
+switch_reply_matches() { [[ ! -e "$ROOT/lease-busy" ]]; }
 load_lnet() {
   if flock -sn "$client_dir/lustre-client.lock" cat /dev/null; then
     echo "module loading did not hold the exclusive lock" >&2
@@ -106,6 +108,29 @@ touch -t 202601010000.03 "$client_dir/activation-incomplete"
 expect_not_live "no switch owns the lock"
 mkdir "$module_dir/lnet"
 check_loader_liveness
+`)
+}
+
+func TestLoaderWaitsForLeaseWithoutBlockingNewMounts(t *testing.T) {
+	loaderFixture(t)(`
+: >"$ROOT/lease-busy"
+rc=0; try_client_lock -x activate_client running || rc=$?
+[[ "$rc" == 75 && ! -s "$ROOT/actions" && ! -e "$client_dir/activation-incomplete" ]]
+request=$(<"$client_dir/switch-request")
+[[ "$request" == "claim "* ]]
+# A workload arrived before the driver acknowledged the claim. Give it back
+# without unloading the old client or gating publishes.
+echo 1 >"$module_dir/lustre/refcnt"
+rm "$ROOT/lease-busy"
+rc=0; try_client_lock -x activate_client running || rc=$?
+[[ "$rc" == 75 && ! -s "$ROOT/actions" && "$(<"$client_dir/switch-request")" == "done ${request#claim }" ]]
+echo 0 >"$module_dir/lustre/refcnt"
+: >"$ROOT/fail-health"
+rc=0; try_client_lock -x activate_client running || rc=$?
+[[ "$rc" == 1 && -e "$client_dir/activation-incomplete" && "$(<"$client_dir/switch-request")" == "claim "* ]]
+rm "$ROOT/fail-health"
+try_client_lock -x activate_client running
+[[ ! -e "$client_dir/activation-incomplete" && "$(<"$client_dir/switch-request")" == "done "* ]]
 `)
 }
 
@@ -336,6 +361,7 @@ func TestLoaderVerificationTimeoutAllowsCleanupAndRetry(t *testing.T) {
 cat >"$client_probe" <<'PROBE'
 #!/bin/bash
 set -eu
+[[ -f "$ROOT/state/activation-incomplete" ]] || exit 0
 [[ "$1" == --locked && -f "$ROOT/state/activation-incomplete" && ! -e /proc/self/fd/9 ]]
 flock -sn "$ROOT/state/lustre-client.lock" cat /dev/null
 rc=0; flock -xn -E 75 "$ROOT/state/lustre-client.lock" cat /dev/null || rc=$?
@@ -344,7 +370,7 @@ echo verified-locks >>"$ROOT/actions"
 PROBE
 # Run the probe and its lock checks in a real child. Inject only the deadline result.
 timeout() {
-  if [[ "${4:-}" == "$client_probe" && -e "$ROOT/expire-probe" ]]; then
+  if [[ "${4:-}" == "$client_probe" && -e "$ROOT/expire-probe" && -e "$client_dir/activation-incomplete" ]]; then
     [[ "$1" == -k && "$2" == 1s && "$3" == 10s ]] || { echo "Unexpected probe deadline: $*" >&2; return 2; }
     shift 3
     "$@" || return $?

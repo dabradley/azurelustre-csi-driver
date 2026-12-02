@@ -437,6 +437,15 @@ func (d *Driver) Run(ctx context.Context, endpoint string) error {
 
 	d.removeNotReadyTaintIfNeeded()
 
+	if d.clientStateDir != "" && d.kubeClient != nil {
+		workerCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			d.runClientLease(workerCtx)
+		}()
+		defer func() { cancel(); <-done }()
+	}
 	return RunGRPCServer(ctx, endpoint, d, d, d)
 }
 

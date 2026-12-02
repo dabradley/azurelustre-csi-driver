@@ -52,6 +52,7 @@ export PATH="${HELM_DIR}:${YQ_DIR}:${PATH}"
 # are derived from the Makefile's canonical flavor list (`make print-all-flavors`)
 # so adding a new flavor in the Makefile automatically extends this check.
 declare -A CHARTS_FOR_DEPLOY_FILE=(
+["deploy/client-upgrade-lease.yaml"]="templates/client-upgrade-lease.yaml"
 ["deploy/csi-azurelustre-controller.yaml"]="templates/controller-deployment.yaml"
 ["deploy/csi-azurelustre-driver.yaml"]="templates/csidriver.yaml"
 ["deploy/rbac-csi-azurelustre-controller.yaml"]="templates/controller-serviceaccount.yaml templates/controller-clusterrole.yaml templates/controller-clusterrolebinding.yaml"

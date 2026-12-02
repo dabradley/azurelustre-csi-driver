@@ -208,6 +208,7 @@ fi
 
 apply_manifest "${repo}/rbac-csi-azurelustre-controller.yaml"
 apply_manifest "${repo}/rbac-csi-azurelustre-node.yaml"
+apply_manifest "${repo}/client-upgrade-lease.yaml"
 kubectl apply -f - <<<"${driver_manifest}"
 apply_manifest "${repo}/csi-azurelustre-controller.yaml"
 apply_manifest "${repo}/pdb-csi-azurelustre-controller.yaml"

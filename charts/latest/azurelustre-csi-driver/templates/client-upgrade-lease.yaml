@@ -1,0 +1,38 @@
+{{- if .Values.rbac.create }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: csi-azurelustre-client-upgrade
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "azurelustre.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["csi-azurelustre-client-upgrade"]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: csi-azurelustre-client-upgrade
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "azurelustre.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "azurelustre.serviceAccountNameNode" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: csi-azurelustre-client-upgrade
+---
+{{- end }}
+apiVersion: coordination.k8s.io/v1
+kind: Lease
+metadata:
+  name: csi-azurelustre-client-upgrade
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "azurelustre.labels" . | nindent 4 }}
