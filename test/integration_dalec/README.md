@@ -57,7 +57,7 @@ There are two exceptions:
 
 - `v0.2.0` uses the `v0.3.0` harness because the original harness contains an
   unpinned dependency that is no longer compatible with its build environment.
-- `TEST_HARNESS_REF` overrides the selected Git ref. Set it to `development`
+- `TEST_HARNESS_REF` overrides the selected Git ref. Set it to `main`
   when testing an untagged local candidate against the current harness.
 
 If the selected ref contains `Dockerfile.csc`, the wrapper builds and loads the

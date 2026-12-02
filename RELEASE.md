@@ -42,21 +42,22 @@ Use `A.B.C` for chart steps and `vX.Y.Z` for driver steps.
 
 ## Branch and documentation model
 
-The `latest` image tag identifies unreleased builds from `development`.
+`main` is the development branch. Its `latest-<flavor>` images and unversioned
+`deploy/*.yaml` are for testing, not the default end-user install. The
+[manifest installer](deploy/install-driver.sh) runs the selected release tag's
+install script against that tag's manifests. Omitting the ref or passing
+`main` selects the default release (`stable_release`).
 
 | Branch | Code and image state | Documentation state |
 | --- | --- | --- |
-| `development` | Ongoing integration and source of product and chart fixes. `IMAGE_VERSION` and deploy images/labels use `latest`; the source chart remains version-neutral. | Product PRs update the `development branch` compatibility row and `Chart configuration` defaults. Step 8 adds published release rows and the recommended chart version. |
-| `release/vX.Y.Z` | Selected development history plus one release-only commit that sets `vX.Y.Z` in the Makefile and deploy manifests. RC and stable driver tags point to validated snapshots. | Updates driver image and DALEC version examples. Published release tables and the recommended chart version remain inherited from the selected development cut. The branch is frozen after the stable tag. |
-| `main` | Validated product history and deploy manifests. `IMAGE_VERSION` remains `latest`; the source chart remains version-neutral. | Step 7 updates the published driver rows, chart-to-driver table, recommended chart version, and current development row. |
+| `main` | All product, chart, and dependency PRs land here. `IMAGE_VERSION` and deploy images/labels use `latest`; the source chart stays version-neutral. | Product PRs update the `main (development only)` row and chart defaults. A publication PR updates the default install and release records in Step 7. |
+| `release/vX.Y.Z` | Branch from a selected `main` commit, add the initial release snapshot, then append only needed fixes. RC and stable tags identify exact commits. | Identify the snapshot in the README and update its version examples. Keep release records and installer defaults as they were at the cut. Freeze the branch after the stable tag. |
 
 Configure the repository accordingly:
 
-- Protect `main` and `development`; require reviewed pull requests and prohibit
-  force pushes.
-- Restrict `release/v*` to release maintainers and permit them to force push.
-  RC iteration rewrites the release snapshot commit with
-  `--force-with-lease`.
+- Protect `main`; require reviewed pull requests and prohibit force pushes.
+- Restrict `release/v*` to release maintainers and prohibit force pushes.
+  Add new commits for RC fixes without rewriting branch history.
 - Protect `v*` tags from update and deletion. Allow only release maintainers to
   create them. This applies to both RC and stable tags.
 
@@ -74,28 +75,24 @@ The DALEC bot discovers upstream tags by polling `git ls-remote --tags` at
 Pushing a CSI tag does not invoke DALEC synchronously, so wait for the next poll
 or request a manual run when the spec PR is needed sooner.
 
-Use release candidates to exercise the generated specs and integration test in
-the staging registry before creating the stable tag. Do not merge prerelease
-spec PRs: merging one would publish the prerelease artifacts to MCR. Both
-prerelease and stable spec PRs require human review.
+Test the images **built by the DALEC spec PR** before creating the stable tag.
+DALEC tests them in a runner-local registry and uploads the images to GitHub
+Actions. Step 2 copies those images to the conformance ACR so AKS can pull
+them. No rebuild or merge is needed. Merge only the separate stable spec PR:
+merging a prerelease spec would publish the RC to MCR.
 
 ```text
-development: selected commit -------- product fix ------------------>
-release RC1: selected commit -- release snapshot (vX.Y.Z-rc.1)
-release RC2: selected commit -- cherry-picked fix -- refreshed snapshot
-                                                        |-- vX.Y.Z-rc.2
-                                                        `-- vX.Y.Z
-main:        previous release -- merge parent of vX.Y.Z -- stable update
+main:    selected commit ----- reviewed fix ----- other work --> publication PR
+              \
+release:       initial snapshot ----- cherry-picked fix
+                      |                        |-- vX.Y.Z-rc.2
+                      `-- vX.Y.Z-rc.1          `-- vX.Y.Z
 ```
 
-Each RC tag preserves the release snapshot tested for that candidate. When a
-product fix is needed, its reviewed development commit is cherry-picked below a
-refreshed release snapshot commit. The release branch itself and its snapshot
-commit are never merged into `development` or `main`. Published tags are never
-moved.
-
-After publication, Step 8 copies the new release records from `main` to
-`development`. The release branch and tags remain unchanged.
+Each RC tag preserves the exact commit tested for that candidate. Append
+reviewed fixes to the release branch and tag the updated tip as the next RC.
+Never move or delete an earlier tag or merge the release branch back to
+`main`. Work on `main` can continue while the release is tested.
 
 Before publishing v1.0.0, validate the
 [0.x to 1.x migration](docs/install-csi-driver.md#migrate-from-0x-to-1x) on a
@@ -110,24 +107,23 @@ discover every file that may need release-specific content.
 
 ## Step 1 - Create the release snapshot
 
-### Select the development cut
+### Select a commit from main
 
-Merge all intended product work to `development`, then create the release
-branch at the exact commit to release:
+Merge the intended product work to `main`, then branch from the reviewed
+commit. To select the current upstream tip:
 
 ```console
-git switch development
-git pull --ff-only
-git switch -c release/vX.Y.Z
+git fetch origin main
+git switch -c release/vX.Y.Z origin/main
 ```
 
-This selected development commit is the initial parent of the release snapshot.
-Work merged to `development` afterward is not part of this release unless it is
+If `main` has moved past the intended cut, use the selected commit SHA instead
+of `origin/main`. Later merges to `main` are not part of this release unless
 deliberately incorporated as described in Step 3.
 
-### Prepare the one release-only commit
+### Prepare the initial release snapshot
 
-Make all release-only changes in one commit at the branch tip:
+Prepare the initial release commit with the following changes:
 
 - **Makefile**: set `IMAGE_VERSION ?= vX.Y.Z`.
 - **Deploy manifests**: in every `deploy/*.yaml` containing the driver image,
@@ -138,16 +134,36 @@ Make all release-only changes in one commit at the branch tip:
   `docs/csi-dev.md`, and `test/integration_dalec/README.md` for `vX.Y.Z`.
   Keep the documented Git/image tag and package/spec version formats, including
   the hyphen and tilde forms in prerelease examples.
+- **README.md**: add this block after the **About** section, before the compatibility
+  table. Replace `vX.Y.Z` with the snapshot version and `<DEFAULT_TAG>` with
+  the value of `stable_release` in the snapshot's installer.
 
-The snapshot commit changes only the Makefile, deploy manifests, and version
-examples listed above. The source chart, published release tables, and
-recommended chart version remain as inherited from `development`; publication
-records are added in Step 7.
+  ````markdown
+  **This snapshot: `vX.Y.Z`.** Once the stable tag exists and its driver images
+  are available in MCR, run this from the repository root to install this version:
+
+  ```shell
+  ./deploy/install-driver.sh vX.Y.Z
+  ```
+
+  With no argument or with `main`, this copy of the installer selects
+  `<DEFAULT_TAG>`, not the snapshot. The `main (development only)` row below
+  describes the development branch, not this checkout. After publication,
+  see the [GitHub Release notes](https://github.com/kubernetes-sigs/azurelustre-csi-driver/releases/tag/vX.Y.Z)
+  for the matching Helm chart version.
+  ````
+
+The snapshot commit changes only the Makefile, deploy manifests, and
+documentation listed above. Its source chart, published release tables,
+recommended chart version, and `stable_release` are inherited from the
+selected `main` commit. The final RC and stable tags point to the same
+snapshot, so do not claim its images or chart are available yet. Use Step 2
+for RC validation and Step 7 to record what shipped.
 
 ### Audit the release surface
 
 Before committing, review the complete working-tree diff against the selected
-development commit (`HEAD` at this point); do not review only the files named
+`main` commit (`HEAD` at this point); do not review only the files named
 above.
 
 Search every current release-bearing area for the previous stable version and
@@ -163,15 +179,18 @@ Confirm that:
 
 - Every flavor from `make print-all-flavors` has the intended versioned deploy
   image and label.
-- The `development branch` row in `README.md` agrees with the selected
+- The README snapshot version, explicit install argument, and release-notes
+  link match the version in the deploy manifests. Its no-argument default
+  matches the installer pin, not the snapshot version.
+- The `main (development only)` row in `README.md` agrees with the selected
   `values.yaml`, including every flavor and Lustre client version.
 - The `Chart configuration` defaults in `charts/README.md` agree with the
   selected `values.yaml`, including each Lustre client version and SHA suffix.
 - The source chart remains `0.0.0` / `latest` / `latest`.
 - There is no `charts/index.yaml`, committed chart archive, or versioned chart
   directory.
-- The previous stable version remains only where it is a deliberate historical
-  record.
+- `stable_release` is unchanged from the selected `main` commit. The candidate
+  must not become the default release.
 - Every changed or newly added release-sensitive file is represented in this
   checklist.
 
@@ -188,9 +207,8 @@ git commit -m "Prepare vX.Y.Z release snapshot"
 git push -u origin release/vX.Y.Z
 ```
 
-The release branch must now be exactly one release-only commit ahead of its
-selected development parent. Wait for every release-branch GitHub check to pass
-before tagging it.
+Wait for every release-branch GitHub check to pass on the pushed commit before
+tagging it.
 
 ## Step 2 - Validate a release candidate
 
@@ -209,70 +227,140 @@ Wait for the scheduled DALEC poll or request a manual upstream-trigger run for
 
 ### Review the prerelease spec PR
 
-Wait for the Azure Container Upstream bot to create or update the separate
-prerelease PR in `dalec-build-defs`. It generates one spec per flavor from the
-project's templates:
+As soon as the bot opens the prerelease PR in `Azure/dalec-build-defs`, select
+**Reviewers → Convert to draft** and confirm the **Draft** badge. If you lack
+permission, have a DALEC maintainer do it. Apply `do-not-merge/hold` and comment
+on the PR: **"RC validation only. Do not mark ready, approve, queue, or merge."**
+If already queued or set to auto-merge, remove it from the queue and disable
+auto-merge. `azcu-bot/hold` prevents bot edits; it does **not** prevent a merge.
 
-```text
-azurelustre-csi-azurelinux3-X.Y.Z~rc.1.yml
-azurelustre-csi-jammy-X.Y.Z~rc.1.yml
-azurelustre-csi-noble-X.Y.Z~rc.1.yml
+Keep the PR open in Draft while the RC is active. Closing it after downloading
+the images can cause the next tag scan to open another ready-for-review PR.
+Check the Draft badge again when the bot updates the candidate.
+
+Review the generated spec for each flavor. Confirm each pins the CSI commit
+tagged for this RC. DALEC uses `~` in package versions and spec filenames
+(for example, `azurelustre-csi-noble-X.Y.Z~rc.1.yml`); use the **Git tag with
+a hyphen** (`vX.Y.Z-rc.1`) for the commands below.
+
+### Copy the DALEC images from GitHub Actions to the conformance ACR
+
+1. On the **DALEC spec PR**, open **Checks → CI Build** for its latest commit.
+   Open the run **Summary** and scroll to **Artifacts**. Use **CI Build**, not
+   the workflow that opened the PR or the production **Publish** workflow.
+2. Take the numeric **run ID** from `/actions/runs/<RUN_ID>` in the URL, not
+   the displayed build number. Wait for `build-success` to pass. The artifacts
+   containing `_image_` are the images; `_sbom_` and `_provenance_` are not.
+3. Run the Bash block below. It prompts for the **DALEC spec PR number**, **CI
+   Build run ID**, and **CSI Git tag**. Use `gh` signed in with Actions read
+   access, `az` signed in with push access to `amlfsconformanceacr`, Docker
+   running for `az acr login`, [azcu](https://github.com/Azure/dalec-build-defs#developing-azcu),
+   [ORAS CLI](https://oras.land/docs/installation/), `jq`, and `tar`.
+
+`gh run download` fetches the image archives. `azcu index create` groups
+their architectures under one tag per flavor, just as DALEC does. `oras cp`
+pushes those images to the conformance ACR without rebuilding them.
+
+```bash
+(
+  set -euo pipefail
+  read -rp 'DALEC spec PR number: ' pr
+  read -rp 'CI Build run ID: ' run
+  read -rp 'Exact CSI Git tag (including v and any -rc.N): ' tag
+  source_repo=Azure/dalec-build-defs
+  head=$(gh pr view "$pr" -R "$source_repo" --json headRefOid --jq .headRefOid)
+  attempt=$(gh run view "$run" -R "$source_repo" --json workflowName,event,status,headSha,jobs,attempt |
+    jq -er --arg head "$head" 'select(.workflowName == "CI Build" and .event == "pull_request"
+      and .status == "completed" and .headSha == $head
+      and any(.jobs[]; .name == "build-success" and .conclusion == "success")) | .attempt') ||
+    { echo "Not a passing CI Build for the current spec PR head ($head)." >&2; exit 1; }
+
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  cd "$work"
+  pattern="*_image_kubernetes-csi_azurelustre-csi_linux-*_${tag}"
+  gh run download "$run" -R "$source_repo" --dir images \
+    -p "$pattern-jammy-[0-9]*" -p "$pattern-noble-[0-9]*" -p "$pattern-azurelinux3-[0-9]*"
+  for image in images/*; do
+    tar -xf "$image/${image##*/}.tar" -C "$image"
+  done
+
+  acr=amlfsconformanceacr
+  registry=$(az acr show --name "$acr" --query loginServer --output tsv)
+  prefix="dalec-ci/$run-$attempt"
+  repository="$registry/$prefix/kubernetes-csi/azurelustre-csi"
+  azcu index create --layouts images --out indexes --registry "$registry" --prefix "$prefix"
+
+  # Verify the platforms inside each image index before pushing anything.
+  jq -r '.indexes[] | [.layout, .tag] | @tsv' indexes/images.json > copies
+  while IFS=$'\t' read -r layout revision_tag; do
+    flavor=${revision_tag#"$tag"-}
+    oras manifest fetch --oci-layout "$layout:$revision_tag" |
+      jq -er --arg flavor "${flavor%-*}" '[$flavor] + ([.manifests[].platform |
+        select(.os == "linux") | .os + "/" + .architecture] | sort) | join(" ")'
+  done < copies | LC_ALL=C sort > platforms
+  diff -u <(printf '%s\n' 'azurelinux3 linux/amd64' 'jammy linux/amd64' 'noble linux/amd64 linux/arm64') platforms
+
+  az acr login --name "$acr"
+  while IFS=$'\t' read -r layout revision_tag; do
+    image="$repository:${revision_tag%-*}"  # Drop the DALEC packaging revision, keep the flavor.
+    expected=$(oras resolve --oci-layout "$layout:$revision_tag")
+    oras cp --from-oci-layout "$layout:$revision_tag" "$image"
+    actual=$(oras resolve "$image")
+    [[ "$actual" == "$expected" ]] || { echo "$image: expected $expected, got $actual" >&2; exit 1; }
+    printf '%s@%s\n' "$image" "$actual"
+  done < copies
+  printf 'DALEC PR head: %s\ncsiRef: %s\ncsiImageRepositoryOverride: %s\ncsiImageTagOverride: %s\n' \
+    "$head" "$tag" "$repository" "$tag"
+)
 ```
 
-DALEC uses `~` inside prerelease package/spec versions so they sort before the
-stable version. Git and image tags retain the SemVer hyphen.
+The three ACR tags point to the images from that run, including **both**
+Noble architectures. A different run or attempt uses a different repository,
+so it cannot overwrite a candidate under test. Record the run URL, spec PR
+head, and the three printed digests. If the spec PR head changes, repeat with
+its new CI Build run; do not reuse the previous images.
 
-### Validate the prerelease images
+### Test the copied images on AKS
 
-Review the generated specs and let PR CI build and test the staging images:
-
-```text
-upstream.azurecr.io/oss/v2/kubernetes-csi/azurelustre-csi:vX.Y.Z-rc.1-<flavor>
-```
-
-CI runs the integration harness from the matching CSI tag. In addition, run the
-current release-image validation against every staging flavor and supported OS,
-including static mounts and dynamic provisioning. Record the validation
-results. **Do not merge the prerelease spec PR.**
-
-This stage validates prerelease driver images. It does not publish an official
-Helm chart or register an AKS extension version. The extension release starts
-only after the stable driver image family is available in MCR.
+Run the Clients **CSI integration** pipeline with the three printed parameter
+values. Set `clusterCoverage=standard`, `deploymentMode=all`,
+`extensionInstallMethod=chart-validation`, and `csiChartVersion=latest`. Select
+Ubuntu 22.04, Ubuntu 24.04, and Azure Linux 3. The prebuilt image overrides
+skip the driver build; the explicit `csiRef` selects the matching manifests,
+chart, and tests. The pipeline and AKS nodes need pull access to the repository.
+Record the results for static mounts and dynamic provisioning on each OS.
+This tests the RC; it neither publishes a chart nor registers an extension.
 
 ## Step 3 - How to incorporate a release-candidate fix
 
 Skip this step when the candidate passes unchanged.
 
-Every product fix must be reviewed and merged to `development` first. Do not
-author a product fix only on the release branch unless it solely affects
-the release-specific commit. Identify the product commit or commits from
-the merged fix; avoid cherry-picking the hosting merge commit.
+Review and merge product fixes to `main` first. Cherry-pick only the reviewed
+fix commits onto the existing tip of `release/vX.Y.Z`. Do not merge `main`
+into the release branch or cherry-pick the PR merge commit. Commit corrections
+that affect only the release snapshot directly on the release branch.
 
-Rebuild the release branch so the product fix is a parent of the one
-release-only snapshot commit.
+When resolving conflicts, keep the product fix and the `vX.Y.Z` release
+metadata in the Makefile, deploy manifests, and snapshot documentation. Keep
+the source chart version-neutral and do not add prospective release records.
 
-If either cherry-pick has conflicts, resolve them. Resolve conflicts in
-favor of the fixed product content plus the stable `vX.Y.Z` release
-metadata. Ensure the correctness of the release-specific Makefile and
-deploy metadata. Keep the Helm charts version-neutral and do not add
-prospective release records.
-
-The release branch tip must again have exactly one release-only logical commit
-over its curated product history. Create the next immutable RC tag, such as
-`vX.Y.Z-rc.2`, and repeat Step 2. Never move or reuse an earlier RC tag.
+Push the branch without force and wait for its checks to pass on the new tip.
+Tag that checked commit with the next RC tag, such as `vX.Y.Z-rc.2`, and repeat
+Step 2. Leave earlier RC tags unchanged.
 
 ## Step 4 - Build and publish the stable images
 
 ### Tag the stable release
 
-After prerelease CI and staging validation pass, tag the final validated
-release snapshot commit with the stable version. When no fixes followed the
-last RC, the RC and stable tags intentionally point to the same commit.
+After prerelease CI and AKS validation pass, confirm that the tip of
+`release/vX.Y.Z` is still the tested RC. If it changed, validate another RC
+before proceeding. Tag the tested commit, not the current `main` tip (replace
+`N` with the final RC number):
 
 ```console
-git switch release/vX.Y.Z
-git tag vX.Y.Z
-git push origin vX.Y.Z
+git tag vX.Y.Z 'vX.Y.Z-rc.N^{commit}'
+git push origin refs/tags/vX.Y.Z
 ```
 
 Wait for the scheduled DALEC poll or request a manual upstream-trigger run for
@@ -280,8 +368,11 @@ Wait for the scheduled DALEC poll or request a manual upstream-trigger run for
 
 ### Review the stable spec PR
 
-Wait for the bot to create the stable spec PR. It generates component-first
-filenames such as:
+Wait for the bot to create the **separate stable spec PR** and keep it in Draft
+until its own AKS validation passes. Once the stable tag
+has superseded the last active RC, close the prerelease PR without merging if
+the bot has not already closed it. Review the stable specs and their pinned CSI
+commit. They have component-first filenames such as:
 
 ```text
 azurelustre-csi-azurelinux3-X.Y.Z.yml
@@ -289,30 +380,33 @@ azurelustre-csi-jammy-X.Y.Z.yml
 azurelustre-csi-noble-X.Y.Z.yml
 ```
 
-### Validate the stable staging images
+### Validate the stable candidate images
 
-Review the generated specs and validate the staging images from PR CI:
-
-```text
-upstream.azurecr.io/oss/v2/kubernetes-csi/azurelustre-csi:vX.Y.Z-<flavor>
-```
+Repeat [the image copy](#copy-the-dalec-images-from-github-actions-to-the-conformance-acr)
+with the **stable** spec PR number, its own CI Build run ID, and `vX.Y.Z`
+(no RC suffix). [Test those images on AKS](#test-the-copied-images-on-aks)
+before approving the stable PR. Do not retag the RC images as stable.
 
 ### Publish to MCR
 
-Merge the stable spec PR. The production workflow publishes the images to:
+Mark only the qualified stable spec PR ready, approve it, and merge it. The production workflow **builds and
+signs the images again**; it does not promote the files from the PR run. It
+publishes to:
 
 ```text
 mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:vX.Y.Z-<flavor>
 ```
 
-Repeat the release-image validation against every published MCR flavor
-(`mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:vX.Y.Z-<flavor>`) to
-confirm the production artifacts match what was validated from staging.
+Repeat the same AKS validation with `csiRef` and `csiImageTagOverride` set to
+`vX.Y.Z` and `csiImageRepositoryOverride` set to
+`mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi`. Record the
+published digests and results for all flavors. Do not assume a production
+digest equals the corresponding PR image digest.
 
 Freeze `release/vX.Y.Z`; its tip must remain the commit referenced by
 `vX.Y.Z`.
 
-## Step 5 - Publish and validate the hidden extension version
+## Step 5 - Publish the chart and validate the preview extension
 
 The extension chart may be published only after every required driver flavor is
 available in MCR. In `Avere-laaso-clients`, open a reviewed PR that updates
@@ -356,23 +450,25 @@ The pipeline must complete these gates in order:
 6. Register extension version `A.B.C` on the preview train with
   `isCustomerHidden=true`.
 
-Record the pipeline run and published chart digest. Validate the hidden
-extension version on supported AKS versions and node OS SKUs. Cover
+Record the pipeline run and published chart digest. Validate the preview
+extension on supported AKS versions and node OS SKUs. Cover
 installation, static mounts, dynamic provisioning, extension reconciliation,
 uninstall, and clean reinstall. Include upgrade validation when a healthy prior
 extension version exists.
 
-Published chart tags are immutable. If hidden validation finds that chart
-content must change, land the chart fix through normal CSI review, update
-`chartGitRef` to the exact reviewed commit, and choose a new chart and extension
-version. Record the focused chart-fix commit because Step 7 must include it in
-`main`. Retain `driverImageVersion=vX.Y.Z` when the driver images are unchanged.
+Published chart tags are immutable. If preview validation finds that chart
+content must change, review the chart fix on `main` and select a new chart
+and extension version. Pin `chartGitRef` to an exact commit containing only
+the intended chart changes relative to the validated source. If necessary,
+backport the reviewed fix onto that source on a separate chart-fix branch;
+do not move the frozen driver branch or tag. Retain `driverImageVersion=vX.Y.Z`
+when the driver images are unchanged.
 
 ## Step 6 - Promote the extension version to stable
 
-After hidden validation passes, rerun the same clients pipeline with the same
-`chartGitRef`, chart/extension version `A.B.C`, driver image version `vX.Y.Z`,
-and flavor set. Change only:
+After the preview extension passes validation, rerun the same clients
+pipeline with the same `chartGitRef`, chart/extension version `A.B.C`,
+driver image version `vX.Y.Z`, and flavor set. Change only:
 
 | Parameter | Value |
 | --- | --- |
@@ -382,110 +478,45 @@ and flavor set. Change only:
 The pipeline verifies that the existing OCI chart has identical extracted
 content and reuses its digest. It must not publish different content under the
 same version. Confirm the extension version is available on the stable train
-before updating the public CSI branch.
+before recommending it in the published chart records.
 
-## Step 7 - Update main and publish the release
+## Step 7 - Record the release on main
 
-### Update main from the validated release
-
-The parent of the stable tag is the exact curated product history validated by
-the release:
-
-```console
-git fetch origin --tags
-git switch main
-git pull --ff-only
-git switch -c update-main-for-vX.Y.Z
-git merge --no-ff -m "Merge validated vX.Y.Z product changes" 'vX.Y.Z^'
-```
-
-`update-main-for-vX.Y.Z` is only an example name for an ordinary pull-request
-branch. It is not a persistent branch or a separate release tier.
-
-This merge includes the selected product history, including any source-chart
-changes that preceded the driver tag, but excludes the release-only snapshot
-commit.
-
-### Preserve deploy URLs used by older installers
-
-Release installs use the selected tag for both the script and its manifests.
-Saved older installers still fetch `main/deploy/`, so keep these YAML files
-pinned for compatibility.
-Do not copy the scripts from the tag. Commit the manifests before applying any
-post-tag fixes so the cherry-picks start from a clean working tree:
+Open one publication PR from the current `main` after validating the published
+driver images and promoting the chart. The reviewed product fixes are already
+on `main`; do not merge the release branch, cherry-pick its snapshot, or
+restore tagged deploy YAML onto `main`.
 
 ```console
-git restore --source vX.Y.Z -- 'deploy/*.yaml'
-git add 'deploy/*.yaml'
-git commit -m "Prepare vX.Y.Z deploy manifests"
+git fetch origin main --tags
+git switch -c publish-vX.Y.Z origin/main
 ```
 
-### Pull in any post-tag chart fixes if necessary
+- After verifying that every driver image flavor for `vX.Y.Z` is available in
+  MCR, set `stable_release` in `deploy/install-driver.sh` to `vX.Y.Z`. Never
+  use an RC as the default release.
+- In `README.md`, add the release row from the tagged manifests and chart
+  configuration. Move the `default script install` label to that row; retain
+  historical rows and the `main (development only)` row. Do not copy the
+  release snapshot's `This snapshot` block to `main`.
+- Record the promoted chart `A.B.C` and its actual driver family in
+  `charts/README.md`. Set the recommended `CHART_VERSION` in that guide and
+  `docs/install-csi-driver.md` to the promoted version.
+- Update the released image and DALEC examples listed in Step 1 without
+  overwriting newer source or documentation from `main`.
 
-If the final `chartGitRef` includes focused chart fixes reviewed after
-the stable driver tag, include those exact commits and their matching deploy
-changes now:
-
-```console
-git cherry-pick -x <post-tag-chart-fix-commit> ...
-```
-
-Resolve any conflicts by preserving the fixes and the `vX.Y.Z` image tags and
-version labels. After applying the fixes, ensure all driver images and
-`app.kubernetes.io/version` labels still use `vX.Y.Z` as in Step 1.
-Do not merge an unbounded newer `development` head.
-
-### Record the release
-
-Update the existing release documentation:
-
-- Set `stable_release` in `deploy/install-driver.sh` to `vX.Y.Z` only after
-  the tag and the released driver images are available. Do not select an RC
-  or bump this pin for a chart-only release.
-- In `README.md`, derive the `main branch` row and new `vX.Y.Z` row from the
-  stable tag's deploy manifests and chart configuration, and update the
-  surrounding flavor text accordingly. The release rows need not already exist
-  in the tagged README. Copy the current `development branch` row from
-  `origin/development`. Keep the existing historical rows.
-- In `charts/README.md`, record the actual promoted chart version `A.B.C` and
-  its driver image family `vX.Y.Z`. Set the recommended install and upgrade
-  examples to `A.B.C`.
-- In `docs/install-csi-driver.md`, set the recommended Helm install and upgrade
-  examples to the same promoted `A.B.C`.
-- Copy the driver image and DALEC version examples prepared in Step 1 from the
-  stable tag into
-  `deploy/README-distribution-specific.md`, `docs/csi-debug.md`,
-  `docs/csi-dev.md`, and `test/integration_dalec/README.md`. Preserve any reviewed
-  post-tag corrections.
-- Keep `IMAGE_VERSION ?= latest`.
-- Keep the source chart at `version: 0.0.0`, `appVersion: latest`, and
-  `image.tag: latest`.
-- Do not add an index, chart archive, or versioned chart directory.
-
-Validate and commit the publication change.
-
-Before opening the PR, repeat the release-surface search and review the complete
-diff from `main`:
-
-```console
-git diff --stat main...HEAD
-git diff main...HEAD
-git grep -n -E 'vPREVIOUS|latest' -- Makefile deploy charts README.md docs \
-  test/integration_dalec/README.md
-```
-
-Open one reviewed PR from the temporary branch to `main`. Confirm that it
-contains the validated product history and stable public references, but not
-the release snapshot commit or versioned Makefile default. Confirm that later
-unrelated `development` work is absent.
+Run `make quicklustre verify sanity-test-local` and review the PR diff against
+`main`. It should change only the install pin and release records/examples.
+The Makefile, unversioned deploy images/labels, and chart source stay in
+their development configuration. The release branch and tags remain unchanged.
 
 ### Create the GitHub release
 
 After the `main` PR merges, cut the
 [GitHub Release](https://github.com/kubernetes-sigs/azurelustre-csi-driver/releases)
-on the driver tag. The release notes should identify the promoted chart version
-and the driver version it deploys. The example below prepends that mapping to
-the generated notes; use the actual versions and adapt the wording as needed.
+on the driver tag. Readers of the tagged README use these notes to find the
+matching promoted Helm chart. Identify the chart version and the driver image
+family it deploys. Use the actual versions in the example below.
 `charts/README.md` remains the authoritative chart-to-driver mapping because
 chart-only releases do not create driver tags.
 
@@ -495,54 +526,21 @@ gh release create vX.Y.Z --verify-tag --title "vX.Y.Z" \
   --generate-notes
 ```
 
-## Step 8 - Update development's published records and install default
-
-After the `main` publication PR merges, create a documentation branch from the
-current `development` branch:
-
-```console
-git switch development
-git pull --ff-only
-git switch -c document-vX.Y.Z-release
-```
-
-Update the existing tables and examples:
-
-- Set only the installer `stable_release` pin to the same tag as `main`.
-- Copy the published flavor text, updated `main branch` row, and new `vX.Y.Z`
-  row in `README.md` from `main`. Keep the current `development branch` row.
-- Copy the new `A.B.C` to `vX.Y.Z` row and recommended `CHART_VERSION=A.B.C`
-  examples in `charts/README.md` from `main`. Keep the `Chart configuration`
-  defaults from `development`.
-- Copy the recommended `CHART_VERSION=A.B.C` examples in
-  `docs/install-csi-driver.md` from `main`.
-- Copy updated driver image and DALEC version examples from
-  `deploy/README-distribution-specific.md`, `docs/csi-debug.md`,
-  `docs/csi-dev.md`, and `test/integration_dalec/README.md` on `main`.
-
-Do not copy release-pinned deploy manifests or overwrite the development image
-version, source chart, or newer product changes. Review the full diff and run
-the canonical validation. Open the normal reviewed PR to `development`.
-
 ## Chart-only releases
 
 A chart release does not require a new driver release. When reviewed chart
 source changes while driver image family `vX.Y.Z` remains valid:
 
-1. Merge the chart fix to `development` and select its exact commit SHA.
+1. Review the chart fix on `main` and select the exact chart-source commit
+   as in Step 5.
 2. Choose a new chart/extension version `A.B.C`; do not create a CSI `vX.Y.Z`
   tag, DALEC spec, or driver image.
 3. Pin clients `chartGitRef` to the selected chart-source commit and retain
   `driverImageVersion=vX.Y.Z`.
-4. Run the hidden validation and stable promotion in Steps 5 and 6.
-5. From a branch based on `main`, include the exact reviewed chart-fix commits
-   used by `chartGitRef`. Do not merge unrelated newer development work.
-6. In that same reviewed `main` PR, add the actual `A.B.C` to `vX.Y.Z` mapping
-  to `charts/README.md`, update the exact install examples in
-  `charts/README.md` and `docs/install-csi-driver.md`, and preserve the current
-  stable driver image tags and version labels in matching deploy manifests.
-7. After the `main` PR merges, copy the new chart row and recommended version
-  to `development` as described in Step 8.
+4. Validate the preview extension, then promote it to stable (Steps 5 and 6).
+5. In one publication PR to `main`, record the chart-to-driver mapping and
+   recommended chart version as in Step 7. Leave the installer pin, driver
+   tags, images, and unversioned deploy manifests unchanged.
 
 The previous chart version remains immutable and available. Advancing `A.B.C`
 does not change the driver version reported by `appVersion` or selected by

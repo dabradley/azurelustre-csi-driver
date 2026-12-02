@@ -178,11 +178,12 @@ func TestInstallReleaseSelection(t *testing.T) {
 		rejectNamespace bool
 	}{
 		{name: "legacy patch rejects custom namespace", args: []string{"v0.7.1"}, namespace: "azurelustre-system", rejectNamespace: true},
-		{name: "next minor honors custom namespace", args: []string{"v0.8.0"}, namespace: "azurelustre-system", expectedRef: "v0.8.0"},
+		{name: "next minor honors custom namespace", args: []string{"v0.8.0"}, namespace: "azurelustre-system", expectedRef: "refs/tags/v0.8.0"},
 		{name: "downloaded script without arguments"},
 		{name: "main selects the default release", args: []string{"main"}},
-		{name: "explicit release", args: []string{"v0.4.0"}, expectedRef: "v0.4.0"},
-		{name: "unavailable release does not mutate cluster", args: []string{"v99.0.0"}, expectedRef: "v99.0.0", missing: true},
+		{name: "explicit release", args: []string{"v0.4.0"}, expectedRef: "refs/tags/v0.4.0"},
+		{name: "fully qualified main selects unreleased manifests", args: []string{"refs/heads/main"}, expectedRef: "refs/heads/main"},
+		{name: "unavailable release does not mutate cluster", args: []string{"v99.0.0"}, expectedRef: "refs/tags/v99.0.0", missing: true},
 	}
 	script, err := filepath.Abs("../../deploy/install-driver.sh")
 	require.NoError(t, err)
@@ -225,7 +226,7 @@ func TestInstallReleaseSelection(t *testing.T) {
 			if tt.expectedRef == "" {
 				require.Regexp(t, `/refs/tags/v[0-9]+\.[0-9]+\.[0-9]+/deploy/install-driver\.sh$`, downloaded[0])
 			} else {
-				require.Equal(t, upstream+"refs/tags/"+tt.expectedRef+"/deploy/install-driver.sh", downloaded[0])
+				require.Equal(t, upstream+tt.expectedRef+"/deploy/install-driver.sh", downloaded[0])
 			}
 			if tt.missing {
 				require.Error(t, runErr, "%s", output)
@@ -235,10 +236,10 @@ func TestInstallReleaseSelection(t *testing.T) {
 				return
 			}
 			require.NoError(t, runErr, "%s", output)
-			// Returning the current script as the tagged payload exercises re-entry.
-			// It must apply manifests from the same tag rather than delegate again.
-			releaseDir := strings.TrimSuffix(downloaded[0], "install-driver.sh")
-			require.Contains(t, downloaded, releaseDir+"csi-azurelustre-controller.yaml")
+			// A tagged installer must not resolve the default again; a branch must
+			// use its own manifests rather than fall back to the default release.
+			manifestDir := strings.TrimSuffix(downloaded[0], "install-driver.sh")
+			require.Contains(t, downloaded, manifestDir+"csi-azurelustre-controller.yaml")
 			require.NotContains(t, downloaded, upstream+"main/deploy/csi-azurelustre-controller.yaml")
 			if tt.namespace != "" {
 				mutations, readErr := fixtures.ReadFile("mutations")

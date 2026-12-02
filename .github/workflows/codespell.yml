@@ -2,9 +2,9 @@
 name: codespell
 on:
   push:
-    branches: [main, development, 'release/**']
+    branches: [main, 'release/**']
   pull_request:
-    branches: [main, development]
+    branches: [main]
 
 permissions:
   contents: read

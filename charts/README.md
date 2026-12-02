@@ -29,7 +29,7 @@ that driver release as informational metadata.
 
 ## Install snapshot (latest development)
 
-Use the in-repo `latest` chart (unreleased development branch content):
+Use the in-repo `latest` chart from `main` to test unreleased changes:
 
     helm install azurelustre ./charts/latest/azurelustre-csi-driver --namespace kube-system --create-namespace
 
