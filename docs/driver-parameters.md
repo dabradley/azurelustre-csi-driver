@@ -168,18 +168,14 @@ controller:
     - "--allow-unadvertised-zones"
 ```
 
-For a direct manifest installation, add the flag to the `azurelustre`
-container in `deploy/csi-azurelustre-controller.yaml`:
+For a direct manifest installation, edit the controller manifest you deployed.
+If you need a fresh copy, use `deploy/csi-azurelustre-controller.yaml` from the
+installed driver's Git tag, not `main`. Preserve the namespace, image, and
+other customizations.
 
-```yaml
-args:
-  - -v=5
-  - --allow-unadvertised-zones
-  - --endpoint=$(CSI_ENDPOINT)
-```
-
-Apply the updated controller manifest after making this change. Do not add the
-flag to the node DaemonSets, CSI provisioner sidecar, or StorageClass.
+Append `--allow-unadvertised-zones` to the existing `args` of the `azurelustre`
+container and reapply only the controller manifest. Do not add the flag to the
+node DaemonSets, CSI provisioner sidecar, or StorageClass.
 
 Set `zone` in the StorageClass to a value supported by AMLFS. The override
 permits an explicit zone only when SKU metadata advertises no zones; it does

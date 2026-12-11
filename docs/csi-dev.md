@@ -146,20 +146,20 @@ for the reused packages, so its dependency and Go-version requirements still app
 
 #### Automated dependency updates
 
-[Dependabot](../.github/dependabot.yml) opens routine Go version updates against
-`development`, with at most ten open PRs. Azure SDK and CSI minor/patch updates
-remain grouped by family; other dependencies receive individual PRs.
+[Dependabot](../.github/dependabot.yml) opens Go module and GitHub Actions
+updates against the default branch, `main`, where product changes are reviewed.
+Routine Go updates have a limit of ten open PRs. Azure SDK and CSI minor/patch
+updates remain grouped by family; other dependencies receive individual PRs.
 
 The Azure cloud provider and its submodules have a separate patch-only group.
 Minor and major version updates are explicitly ignored, including minor updates
 of the `v0` client modules, because their shared Azure SDK types can change.
-Kubernetes updates and larger provider-family updates require deliberate version
-selection and compatibility verification.
+Routine Kubernetes updates and larger provider-family updates require
+deliberate version selection and compatibility verification.
 
 Patch-only updates are not guaranteed compatible and do not impose a Go-version
-ceiling. CI still checks every candidate. This policy does not change the GitHub
-Actions configuration or security-update behavior; the non-default target branch
-scopes these settings to routine version updates.
+ceiling. CI still checks every candidate. Security updates also target `main`;
+the semver exclusions above apply to routine version updates.
 
 ### Ubuntu mirror startup tests
 

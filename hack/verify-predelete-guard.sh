@@ -119,7 +119,7 @@ for deadline in 300 721; do
   for guard_enabled in true false; do
     for rbac_create in true false; do
       rendered=$(helm template docs-test "${NOTES_CHART}" --namespace docs-namespace \
-        -s templates/notes-probe.yaml --set-string csidriver.name=docs.csi.example.com \
+        -s templates/notes-probe.yaml --set-string csidriver.name=docs.csi.example.com,image.tag=v1.2.3 \
         --set "preDeleteGuard.enabled=${guard_enabled},rbac.create=${rbac_create},preDeleteGuard.ttlSecondsAfterFinished=61,preDeleteGuard.activeDeadlineSeconds=${deadline}")
       notes=$(yq eval '.data.notes' - <<<"${rendered}")
       guard_notes_valid=false
@@ -140,10 +140,11 @@ for deadline in 300 721; do
       [[ "${notes}" == *"WARNING: preDeleteGuard.enabled=false"* ]] && disabled_warning=true
       [[ "${notes}" == *"WARNING: preDeleteGuard.enabled=true but rbac.create=false"* ]] && rbac_warning=true
       [[ "${guard_enabled}" == true && "${rbac_create}" == false ]] && expected_rbac_warning=true
-      if [[ "${notes}" == *"Choose what data to retain BEFORE deleting claims"* && \
+      if [[ "${notes}" == "Azure Lustre CSI Driver (v1.2.3) installed."* && \
+        "${notes}" == *"Choose what data to retain BEFORE deleting claims"* && \
         "${notes}" == *'reclaim policy "Delete"'* && "${notes}" == *'"Retain" preserves it.'* && \
         "${notes}" == *"helm uninstall docs-test -n docs-namespace --wait --timeout $((deadline + 60))s"* && \
-        "${notes}" == *"https://github.com/kubernetes-sigs/azurelustre-csi-driver/blob/development/charts/README.md#uninstall"* && \
+        "${notes}" == *"https://github.com/kubernetes-sigs/azurelustre-csi-driver/blob/main/charts/README.md#uninstall"* && \
         "${guard_notes_valid}" == true && "${disabled_warning}" != "${guard_enabled}" && \
         "${rbac_warning}" == "${expected_rbac_warning}" ]]; then
         echo "PASS: uninstall notes (guard=${guard_enabled}, rbac=${rbac_create}, deadline=${deadline})"

@@ -63,14 +63,22 @@ az identity federated-credential create \
 
 ### 5. Install/upgrade the chart with the identity's client ID
 
+Choose a [released chart version](../charts/README.md#released-chart-versions)
+from MCR. To change only the identity of an existing Helm release, follow the
+[upgrade precautions](../charts/README.md#upgrade), use its current name,
+namespace, and chart version, and add `--reuse-values` to keep its other settings.
+
 ```bash
-helm upgrade --install azurelustre-csi-driver \
-  charts/latest/azurelustre-csi-driver \
-  --namespace kube-system \
+CHART_VERSION=0.7.0
+helm upgrade --install azurelustre --wait \
+  oci://mcr.microsoft.com/microsoft.azuremanagedlustre/azurelustre-csi-driver \
+  --namespace kube-system --create-namespace \
+  --version "${CHART_VERSION}" \
   --set IsWorkloadIdentityEnabled=Enabled \
-  --set IdentityClientId="${USER_ASSIGNED_CLIENT_ID}"
-# add --set IdentityTenantId="<TENANT_ID>" only for cross-tenant scenarios
+  --set IdentityClientId="${USER_ASSIGNED_CLIENT_ID:?Set the client ID from step 2}"
 ```
+
+For cross-tenant scenarios only, add `--set IdentityTenantId="<TENANT_ID>"`.
 
 ### 6. Verify
 

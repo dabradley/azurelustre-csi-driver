@@ -14,6 +14,11 @@ The table maps each chart version to its independent driver image family.
 The chart's `appVersion` reports that driver release as informational metadata;
 `image.tag` selects the driver image family.
 
+If you are reading this guide at a driver release tag, see that tag's
+[GitHub Release notes](https://github.com/kubernetes-sigs/azurelustre-csi-driver/releases)
+for the matching chart version. The examples below may still name the chart
+recommended when the snapshot was cut.
+
 ```shell
 CHART_VERSION=0.7.0
 helm install azurelustre --wait \
@@ -88,12 +93,18 @@ For the full list of configurable values, version history, and advanced Helm usa
     ./deploy/install-driver.sh
     ```
 
-The remote command runs the current script from `main`. The installer in this
-checkout uses its pinned release when you omit the ref or pass `main`.
+The installer on `main` defaults to the release pinned in the script.
+Passing `main` is the same as omitting the argument. The remote command
+downloads a fresh copy each time. A saved copy keeps its original default.
 
-To install a specific release, including one you've checked out, pass its
-tag, for example `./deploy/install-driver.sh v0.7.0`. The installer and
-manifests come from the selected tag.
+To install a specific release, pass its tag, for example
+`./deploy/install-driver.sh v0.7.0`. The script from `main` runs that
+release's installer with its matching manifests. Pass the tag even from a
+release checkout, since its installer may default to an earlier release.
+
+Older installers, including the one in `v0.7.0`, have no release pin.
+If you omit the argument or pass `main`, they use the development
+manifests on `main`, which reference `latest-<flavor>` images.
 
 For an untagged change, check out the branch or commit and run
 `./deploy/install-driver.sh local` from that checkout. This uses the local

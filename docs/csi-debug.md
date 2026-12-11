@@ -800,19 +800,26 @@ kubectl logs -n kube-system -l component=kube-controller-manager | grep -i daemo
    ```sh
    # Verify DaemonSets are active
    kubectl get ds -n kube-system -l app=csi-azurelustre-node
-
-   # If DaemonSet is missing or corrupted, redeploy
-   kubectl apply -f deploy/csi-azurelustre-node-jammy.yaml
-   kubectl apply -f deploy/csi-azurelustre-node-noble.yaml
-   kubectl apply -f deploy/csi-azurelustre-node-azurelinux3.yaml
    ```
 
-3. **Force pod creation if needed:**
+3. **Restore a missing or damaged DaemonSet:**
+
+   If Helm or the AKS extension manages the driver, use that installation
+   method to repair it. Do not apply standalone manifests to those installations.
+
+   For a manifest installation, reapply only the affected flavor from the
+   **installed driver's Git tag**, not `main`. If you customized the namespace
+   or manifest, use your deployed copy instead. Before replacing node pods,
+   [stop affected workloads and wait for unmounts](../charts/README.md#upgrade).
+
+   This example restores the unmodified Jammy DaemonSet for `v0.7.0` in
+   `kube-system`. Substitute the installed tag and the affected flavor
+   (`jammy`, `noble`, or `azurelinux3`).
 
    ```sh
-   # Delete and recreate DaemonSet (last resort)
-   kubectl delete ds -n kube-system csi-azurelustre-node-jammy
-   kubectl apply -f deploy/csi-azurelustre-node-jammy.yaml
+   DRIVER_TAG=v0.7.0
+   FLAVOR=jammy
+   kubectl apply -f "https://raw.githubusercontent.com/kubernetes-sigs/azurelustre-csi-driver/refs/tags/${DRIVER_TAG}/deploy/csi-azurelustre-node-${FLAVOR}.yaml"
    ```
 
 ---
