@@ -42,7 +42,8 @@ jobs:
         id: tool-versions
         shell: bash
         run: |
-          echo "golangci_lint=$(hack/verify-golangci-lint.sh --tool-version)" >> "${GITHUB_OUTPUT}"
+          version=$(hack/ensure-golangci-lint.sh --tool-version)
+          echo "golangci_lint=${version}" >> "${GITHUB_OUTPUT}"
       - name: Run linter
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a  # v9.3.0
         with:

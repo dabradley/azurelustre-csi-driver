@@ -22,29 +22,17 @@ set -o pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "${ROOT}"
 
-readonly MISSPELL_VERSION="v0.3.4"
-readonly MISSPELL_DIR="${ROOT}/_output/tools/misspell/${MISSPELL_VERSION}"
-readonly MISSPELL_BIN="${MISSPELL_DIR}/misspell"
-
-# create a temporary directory
-TMP_DIR=$(mktemp -d)
-
-trap 'echo "Cleaning up..."; rm -rf "${TMP_DIR}"' EXIT
-
-installed_version=""
-if [[ -x "${MISSPELL_BIN}" ]]; then
-  installed_version=$("${MISSPELL_BIN}" -v 2>&1) || installed_version=""
+if [[ $# -ne 0 ]]; then
+  echo "Usage: $0" >&2
+  exit 2
 fi
-if [[ "${installed_version}" != "${MISSPELL_VERSION}" ]]; then
-  rm -rf "${MISSPELL_DIR}"
-  mkdir -p "${MISSPELL_DIR}"
-  echo "Installing misspell ${MISSPELL_VERSION} ..."
-  GOBIN="${MISSPELL_DIR}" go install -ldflags "-X main.version=${MISSPELL_VERSION}" "github.com/client9/misspell/cmd/misspell@${MISSPELL_VERSION}"
-fi
+MISSPELL_BIN=$("${ROOT}/hack/ensure-misspell.sh")
 
 # check spelling
+TMP_DIR=$(mktemp -d)
+trap 'echo "Cleaning up..."; rm -rf "${TMP_DIR}"' EXIT
 RES=0
-echo "Checking spelling with misspell ${MISSPELL_VERSION}..."
+echo "Checking spelling with ${MISSPELL_BIN}..."
 ERROR_LOG="${TMP_DIR}/errors.log"
 git ls-files -z ':!vendor/**' | xargs -0 -- "${MISSPELL_BIN}" > "${ERROR_LOG}"
 if [[ -s "${ERROR_LOG}" ]]; then

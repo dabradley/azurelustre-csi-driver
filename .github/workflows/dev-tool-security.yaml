@@ -1,0 +1,145 @@
+---
+name: Development tool security
+
+on:
+  pull_request:
+    branches: [main, development]
+  push:
+    branches: [main, development, 'release/**']
+  schedule:
+    - cron: '21 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisory:
+    name: ${{ matrix.inventory }} (advisory)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        inventory: [packages, binaries]
+    env:
+      INVENTORY: ${{ matrix.inventory }}
+      LC_ALL: C
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Read Go release series
+        id: go-version
+        if: matrix.inventory == 'binaries'
+        run: |
+          version=$(hack/ci-go-version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417  # v6.3.0
+        if: matrix.inventory == 'binaries'
+        with:
+          go-version: ${{ steps.go-version.outputs.version }}
+          check-latest: true
+          cache: false
+      - name: Install checksum-pinned advisory scanner
+        env:
+          VERSION: '0.77.0'
+          SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+        run: |
+          mkdir "$RUNNER_TEMP/advisory-scanner"
+          hack/tools/download-verified.sh \
+            "https://github.com/aquasecurity/trivy/releases/download/v${VERSION}/trivy_${VERSION}_Linux-64bit.tar.gz" \
+            "$SHA256" "$RUNNER_TEMP/trivy.tar.gz"
+          tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$RUNNER_TEMP/advisory-scanner" trivy
+          echo "$RUNNER_TEMP/advisory-scanner" >> "$GITHUB_PATH"
+      - name: Prepare npm and Python locks
+        if: matrix.inventory == 'packages'
+        run: |
+          inputs="$RUNNER_TEMP/inputs"
+          mkdir -p "$inputs"/{yamllint,codespell}
+          cp hack/tools/markdownlint/package{,-lock}.json "$inputs/"
+          cp hack/tools/yamllint-requirements.txt "$inputs/yamllint/requirements.txt"
+          version=$(hack/verify-codespell.sh --tool-version)
+          printf 'codespell==%s\n' "$version" > "$inputs/codespell/requirements.txt"
+          cd "$inputs"
+          jq -er --slurpfile manifest package.json '
+            .packages["node_modules/markdownlint-cli"].version as $cli |
+            if $cli == null or $cli != $manifest[0].dependencies["markdownlint-cli"] then error("markdownlint-cli pin mismatch") else .packages end |
+            to_entries[] | select(.key != "") |
+            ["package-lock.json", "npm", (.value.name // (.key | split("node_modules/") | last)), (.value.version // error("missing locked version"))] | @tsv
+          ' package-lock.json > ../expected.tsv
+          grep -q '^yamllint==' yamllint/requirements.txt
+          awk -v OFS='\t' '
+            /^[[:space:]]*(#|--hash=|$)/ { next }
+            split($1, pin, "==") != 2 || pin[2] == "" { print "Expected an exact pin: " $0 > "/dev/stderr"; exit 1 }
+            { print FILENAME, "pip", tolower(pin[1]), pin[2] }
+          ' yamllint/requirements.txt codespell/requirements.txt >> ../expected.tsv
+      - name: Prepare verification binaries
+        if: matrix.inventory == 'binaries'
+        run: |
+          inputs="$RUNNER_TEMP/inputs"
+          mkdir "$inputs"
+          for tool in helm yq golangci-lint misspell; do
+            binary=$("hack/ensure-${tool}.sh")
+            cp "$binary" "$inputs/$tool"
+            go version -m -json "$inputs/$tool" | jq -er --arg target "$tool" '
+              ([$target, "gobinary", .Main.Path, .Main.Version],
+               [$target, "gobinary", "stdlib", (.GoVersion | sub("^go"; "v"))]) | @tsv'
+          done > "$RUNNER_TEMP/expected.tsv"
+      - name: Scan verification tools
+        id: scan
+        working-directory: ${{ runner.temp }}
+        run: |
+          options=(--scanners vuln --pkg-types library --list-all-pkgs --ignorefile /dev/null
+                   --offline-scan --disable-telemetry --format json --output report.json --exit-code 10)
+          status=0
+          if [[ "$INVENTORY" == packages ]]; then
+            trivy fs --include-dev-deps "${options[@]}" inputs || status=$?
+          else
+            trivy rootfs "${options[@]}" inputs || status=$?
+          fi
+          if [[ "$status" != 0 && "$status" != 10 ]]; then exit "$status"; fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          if [[ "$status" == 10 ]]; then
+            echo "::warning::Development tool vulnerabilities found. See the job summary."
+            trivy convert --format table --table-mode detailed --output findings.txt report.json
+            {
+              echo "**Findings ($INVENTORY).** Full results are in the JSON artifact; the table below is limited to 800 KB."
+              echo '```text'
+              head -c 800000 findings.txt
+              printf '\n```\n'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Check Trivy inventoried the expected inputs
+        working-directory: ${{ runner.temp }}
+        run: |
+          test -s expected.tsv
+          sort -u -o expected.tsv expected.tsv
+          jq -r 'if .SchemaVersion != 2 then error("unsupported Trivy report schema") else . end |
+            .Results[]? as $r | $r.Packages[]? |
+            [$r.Target, $r.Type, (if $r.Type == "pip" then (.Name | ascii_downcase) else .Name end), .Version] | @tsv
+          ' report.json | sort -u > observed.tsv
+          comm -23 expected.tsv observed.tsv > missing.tsv
+          if [[ -s missing.tsv ]]; then
+            echo "Missing from the Trivy inventory (target, type, package, version):" >&2
+            cat missing.tsv >&2
+            exit 1
+          fi
+      - name: Publish full scanner report
+        if: ${{ !cancelled() && steps.scan.outputs.status != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: dev-tool-${{ matrix.inventory }}
+          path: ${{ runner.temp }}/report.json
+          if-no-files-found: error
+      - name: Report clean inventory
+        if: ${{ success() && steps.scan.outputs.status == '0' }}
+        run: echo "**No known findings** in the verified $INVENTORY inventory." >> "$GITHUB_STEP_SUMMARY"
+      - name: Mark incomplete check
+        if: failure()
+        run: |
+          echo "::error::Development tool check incomplete. See the failed step; do not treat this as a clean scan."
+          echo "**Incomplete:** could not complete the $INVENTORY check or publish its report. See the failed step." >> "$GITHUB_STEP_SUMMARY"

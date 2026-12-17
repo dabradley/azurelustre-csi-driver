@@ -70,6 +70,11 @@ The [npm update rule](../.github/dependabot.yml) follows the repository's
 default branch. It takes effect once the rule and Markdown tool files are
 present there.
 
+The separate [development tool vulnerability report](verification-tools.md#development-tool-vulnerability-report)
+runs only in GitHub Actions against the verification tools selected for developers
+and CI. Read the run summary or trigger the workflow there; there is no local
+scanner prerequisite. The blocking driver image checks remain separate.
+
 Go lint policy is defined in [.golangci.yaml](../.golangci.yaml). Verification
 uses `modernize` for current Go idioms, `unparam` for unused parameters and
 results, and `fatcontext` for nested contexts in loops and closures. Tests use

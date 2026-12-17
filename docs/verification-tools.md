@@ -9,19 +9,91 @@ Run these commands from the repository root in Bash. Metadata queries use
 | --- | --- | --- |
 | Helm | [ensure-helm.sh](../hack/ensure-helm.sh) | `HELM_VERSION`, both architecture hashes |
 | yq | [ensure-yq.sh](../hack/ensure-yq.sh) | `YQ_VERSION`, both architecture hashes |
-| golangci-lint | [verify-golangci-lint.sh](../hack/verify-golangci-lint.sh) | `GOLANGCI_LINT_VERSION`, both architecture hashes |
+| golangci-lint | [ensure-golangci-lint.sh](../hack/ensure-golangci-lint.sh) | `GOLANGCI_LINT_VERSION`, both architecture hashes |
 | ShellCheck | [verify-shellcheck.sh](../hack/verify-shellcheck.sh) | `SHELLCHECK_VERSION` without `v`, both hashes |
 | codespell | [verify-codespell.sh](../hack/verify-codespell.sh) | Version, wheel URL, wheel hash |
 | yamllint | [requirements](../hack/tools/yamllint-requirements.txt), [verifier](../hack/verify-yamllint.sh) | Complete dependency lock, `YAMLLINT_VERSION` |
 | markdownlint | [package.json](../hack/tools/markdownlint/package.json), [package-lock.json](../hack/tools/markdownlint/package-lock.json) | Exact `markdownlint-cli` dependency, complete npm lock, Node.js requirements |
-| misspell | [verify-spelling.sh](../hack/verify-spelling.sh) | `MISSPELL_VERSION`, including `v` |
-| Trivy | [trivy.yaml](../.github/workflows/trivy.yaml) | `TRIVY_VERSION` for all three image scans |
+| misspell | [ensure-misspell.sh](../hack/ensure-misspell.sh) | `MISSPELL_VERSION`, including `v` |
+| Trivy (driver images) | [trivy.yaml](../.github/workflows/trivy.yaml) | `TRIVY_VERSION` for all three blocking image scans |
+| Trivy (verification tools) | [dev-tool-security.yaml](../.github/workflows/dev-tool-security.yaml) | Advisory scanner version and Linux amd64 release archive SHA-256 |
 
-The [Go lint workflow](../.github/workflows/static.yaml) reads the script's
-`--tool-version`; codespell's workflow uses its local verifier. Do not add
-duplicate pins. Action commit SHAs pin the action, not necessarily its tool.
+For Helm, yq, golangci-lint and misspell, the verifiers and the binary scan
+call the same `ensure-*` helper. It installs or reuses the pinned executable
+and prints its absolute path on stdout. The [Go lint workflow](../.github/workflows/static.yaml)
+uses `ensure-golangci-lint.sh --tool-version` to read the pin without installing.
+Codespell's workflow runs its local verifier. Do not duplicate pins. Action
+commit SHAs pin the action, not necessarily its tool.
 [Dependabot](../.github/dependabot.yml) checks Actions, Go modules and the
 markdownlint CLI. Shell constants and the Python lock need separate maintenance.
+
+## Development tool vulnerability report
+
+The [Development tool security workflow](../.github/workflows/dev-tool-security.yaml)
+compares the repository-selected verification tools with Trivy's vulnerability
+database. Locked installs and Dependabot version updates are not vulnerability
+checks. The report runs only in GitHub Actions. It does not install a scanner
+on developer machines, run as part of `make verify`, or change the three
+blocking driver image scans.
+
+| Actions job | What gets checked |
+| --- | --- |
+| `packages` | `trivy fs` reads the complete Markdownlint npm lock (including dev dependencies), the hashed yamllint requirements, and a requirement derived from the codespell verifier's wheel pin. It does not install npm or Python packages. |
+| `binaries` | `trivy rootfs` reads the actual Helm, yq, golangci-lint and misspell executables selected by the normal installers. This includes their embedded Go modules and standard libraries, which a source lockfile scan would miss. |
+
+Both jobs run on PRs into `main` and `development`, pushes to those branches
+and `release/**`, and manual dispatch. The weekly schedule runs on the default
+branch once the workflow is present there, so new advisories don't need a PR to
+be discovered. In the **Actions run summary**:
+
+- **No known findings** means the expected packages or binaries were inventoried
+  and Trivy reported no matching advisories.
+- **Findings** produce a warning, not a failed check. The summary shows Trivy's
+  findings table (up to 800 KB), including installed and fixed versions. Download the
+  `dev-tool-packages` or `dev-tool-binaries` JSON artifact for every finding.
+  All severities and findings without fixes are included.
+- **Incomplete** is a failed check, not a clean result. Inspect the failed step
+  for input, scanner/database, inventory or upload errors. The other job can
+  still finish. Leave these jobs out of required branch checks while advisory.
+
+To request a fresh check, open **Development tool security** in the **Actions**
+tab and select **Run workflow**.
+The workflow runs Trivy directly: exit `10` means findings; any other nonzero
+scan status is an error. Exit `0` alone is not proof of coverage. The workflow
+checks the locked package versions and each binary's main module and Go standard
+library against Trivy's inventory before it reports a clean result.
+
+### Coverage limits and remediation
+
+CI checks the shared pins on Linux amd64, not every developer's machine.
+Different architectures or a misspell executable cached from an older Go
+compiler can have different findings. The report is a package-version match,
+not proof that the affected code runs. It does not cover ShellCheck's compiled
+Haskell dependencies, system libraries, host toolchains or package managers, the scanner itself, or code
+bundled in Actions. Release checksums verify identity, not absence of vulnerabilities.
+
+The reporting baseline (2026-12-17) keeps the existing pins. Known follow-ups
+remain visible; none are suppressed:
+
+- **Markdownlint:** [GHSA-238p-pmpm-9mq7](https://github.com/advisories/GHSA-238p-pmpm-9mq7)
+  affects KaTeX 0.16.47. The first fixed release (0.18.2) is outside the
+  `^0.16.0` range accepted by `micromark-extension-math` 3.1.0. Recheck when
+  the upstream chain changes; don't force an incompatible override or CLI downgrade.
+- **Helm and yq:** The existing releases embed affected Go dependencies. Review
+  Helm 3.22.2 and yq 4.55.1 separately with both architecture hashes and the
+  chart and uninstall checks. A newer Helm release can still have findings.
+- **golangci-lint:** The 2.16.0 upgrade trial exposed four blocking lint
+  diagnostics: an unchecked channel result, two directory modes, and a test
+  credential file in a shared temporary directory. Triage them before adopting
+  the release; don't disable the rules to pass verification.
+- **misspell:** An existing binary retains the standard library it was built
+  with. For findings in that library, select a patched, supported Go compiler
+  and rebuild the cached executable rather than changing the misspell module pin.
+
+For each remediation, review the upstream release and compatibility, preserve
+the lockfiles and integrity checks, run the affected advisory job again, and
+finish with [the normal upgrade validation](#validate-an-update). If a fix must
+wait, document the affected pin, reason and condition for revisiting it here.
 
 ## Native releases
 

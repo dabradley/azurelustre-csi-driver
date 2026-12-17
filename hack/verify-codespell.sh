@@ -18,9 +18,17 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "${ROOT}"
-PYTHON_BIN=$("${ROOT}/hack/ensure-python.sh")
 
 readonly CODESPELL_VERSION="2.2.6"
+if [[ $# -eq 1 && "$1" == "--tool-version" ]]; then
+  printf '%s\n' "${CODESPELL_VERSION}"
+  exit 0
+fi
+if [[ $# -ne 0 ]]; then
+  echo "Usage: $0 [--tool-version]" >&2
+  exit 2
+fi
+PYTHON_BIN=$("${ROOT}/hack/ensure-python.sh")
 readonly CODESPELL_URL="https://files.pythonhosted.org/packages/46/e0/5437cc96b74467c4df6e13b7128cc482c48bb43146fb4c11cf2bcd604e1f/codespell-2.2.6-py3-none-any.whl"
 readonly CODESPELL_SHA256="9ee9a3e5df0990604013ac2a9f22fa8e57669c827124a2e961fe8a1da4cacc07"
 readonly CODESPELL_DIR="${ROOT}/_output/tools/codespell/${CODESPELL_VERSION}"
