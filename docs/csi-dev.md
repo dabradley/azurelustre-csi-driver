@@ -34,14 +34,19 @@ Verification tools are pinned and installed under
 `_output/tools/<tool>/<version>` in the repository, not into system directories.
 Keep this directory between local runs to reuse the installations. Release
 downloads are checked against pinned SHA-256 checksums before installation.
-A Go compiler meeting the minimum in [go.mod](../go.mod), Python 3.8 or later
-available as `python3`, and Node.js 20 or later remain prerequisites.
-Installing uncached Python tools requires pip, and installing
-uncached markdownlint requires npm. Python-based verifiers use the shared
+Use a Go compiler meeting the minimum in [go.mod](../go.mod) and Python 3.8 or
+later available as `python3`. Installing uncached Python tools requires pip.
+Python-based verifiers use the shared
 [Python prerequisite check](../hack/ensure-python.sh) to report how to install
 or activate a missing prerequisite. Verification does not create or modify the system
-`python` command. The [Linux workflow](../.github/workflows/linux.yaml) selects
-Python 3.12 explicitly; fresh CI runners install the pinned verification tools.
+`python` command.
+
+Markdown verification requires Node.js 22.22.2 or later on 22.x, 24.15.0 or
+later on 24.x, or 26 or later. The [npm project](../hack/tools/markdownlint/package.json)
+requires npm on the first run and after a change to the manifest, lockfile or
+Node.js version. A valid cached installation needs only Node.js, not npm.
+The [Linux workflow](../.github/workflows/linux.yaml) selects Python 3.12 and
+Node.js 24.x explicitly.
 
 The module's `go` directive declares the minimum version; it does not select the
 latest compiler patch. CI uses [ci-go-version.sh](../hack/ci-go-version.sh) to
@@ -61,6 +66,9 @@ toolchain. Record the resolved compiler version for release builds.
 
 For pin locations, release hashes, dependency-lock updates, and isolated
 validation commands, see [Maintaining verification tools](verification-tools.md).
+The [npm update rule](../.github/dependabot.yml) follows the repository's
+default branch. It takes effect once the rule and Markdown tool files are
+present there.
 
 Go lint policy is defined in [.golangci.yaml](../.golangci.yaml). Verification
 uses `modernize` for current Go idioms, `unparam` for unused parameters and

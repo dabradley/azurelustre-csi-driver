@@ -13,15 +13,15 @@ Run these commands from the repository root in Bash. Metadata queries use
 | ShellCheck | [verify-shellcheck.sh](../hack/verify-shellcheck.sh) | `SHELLCHECK_VERSION` without `v`, both hashes |
 | codespell | [verify-codespell.sh](../hack/verify-codespell.sh) | Version, wheel URL, wheel hash |
 | yamllint | [requirements](../hack/tools/yamllint-requirements.txt), [verifier](../hack/verify-yamllint.sh) | Complete dependency lock, `YAMLLINT_VERSION` |
-| markdownlint | [verify-markdownlint.sh](../hack/verify-markdownlint.sh) | `MARKDOWNLINT_VERSION`, Node minimum |
+| markdownlint | [package.json](../hack/tools/markdownlint/package.json), [package-lock.json](../hack/tools/markdownlint/package-lock.json) | Exact `markdownlint-cli` dependency, complete npm lock, Node.js requirements |
 | misspell | [verify-spelling.sh](../hack/verify-spelling.sh) | `MISSPELL_VERSION`, including `v` |
 | Trivy | [trivy.yaml](../.github/workflows/trivy.yaml) | `TRIVY_VERSION` for all three image scans |
 
 The [Go lint workflow](../.github/workflows/static.yaml) reads the script's
 `--tool-version`; codespell's workflow uses its local verifier. Do not add
 duplicate pins. Action commit SHAs pin the action, not necessarily its tool.
-[Dependabot](../.github/dependabot.yml) updates Actions and Go modules; shell
-constants and the Python lock need separate maintenance.
+[Dependabot](../.github/dependabot.yml) checks Actions, Go modules and the
+markdownlint CLI. Shell constants and the Python lock need separate maintenance.
 
 ## Native releases
 
@@ -106,25 +106,71 @@ runtime dependencies, lock those too. Verify a deliberate file-based spelling
 error returns nonzero and its output still matches the file/line/message
 groups in [codespell-problem-matcher.json](../.github/codespell-problem-matcher.json).
 
+## Updating markdownlint
+
+Update `markdownlint-cli`, not the `markdownlint` library it depends on.
+[verify-markdownlint.sh](../hack/verify-markdownlint.sh) reads the exact CLI
+version from the [private npm project](../hack/tools/markdownlint/package.json).
+Do not edit the script, install a global CLI or update files under `_output`.
+
+Choose a [reviewed release](https://github.com/igorshubovych/markdownlint-cli/releases).
+Replace `0.50.1` in both examples with that version. Check the release notes,
+Node.js requirements and dependencies first:
+
+```bash
+node --version && npm --version &&
+  npm view markdownlint-cli@0.50.1 version engines dependencies --json
+```
+
+**To upgrade the CLI**, update the exact pin and regenerate the lock together:
+
+```bash
+npm --prefix hack/tools/markdownlint install --save-exact --package-lock-only \
+  --engine-strict --ignore-scripts --no-audit --no-fund markdownlint-cli@0.50.1
+```
+
+**To refresh transitive dependencies without changing the CLI**, use this
+instead. Routine npm version PRs target the direct dependency, so do not rely
+on them to refresh every indirect package.
+
+```bash
+npm --prefix hack/tools/markdownlint update --package-lock-only \
+  --engine-strict --ignore-scripts --no-audit --no-fund
+```
+
+Review the changed versions, registry URLs and integrity hashes. Check the
+resolved tree and lint the repository:
+
+```bash
+npm --prefix hack/tools/markdownlint ls --package-lock-only --all &&
+  hack/verify-markdownlint.sh
+```
+
+Commit the changed npm files together. The verifier copies them into a cache
+keyed by CLI version, a digest of both files and the exact Node.js version.
+It runs `npm ci` with engine checks enabled and install scripts disabled.
+A lock-only change therefore takes effect without deleting the old cache.
+
+Transitive packages can require a newer Node.js release than the CLI declares.
+Check the supported versions in [the development guide](csi-dev.md) and
+[validate the update](#validate-an-update) on each supported release line.
+If a runtime change is needed, update `engines.node`, the development guide,
+the Linux workflow and the validation versions below together.
+
 ## Other packages and runtimes
 
 ```bash
-npm view markdownlint-cli@0.48.0 version engines dependencies --json
 go list -m -mod=mod -json github.com/client9/misspell@v0.3.4
 ```
 
-Review release notes and Go toolchain compatibility for misspell/golangci-lint,
-and `engines.node` for markdownlint. The npm installation still permits ranged
-transitive dependencies; a version bump does not make it a complete lock.
+Review release notes and Go toolchain compatibility for misspell/golangci-lint.
 For Trivy, check compatibility with the selected action revision and validate
 all three configured image scans; `make verify` does not run those scans.
 
-When raising a runtime minimum, update [ensure-python.sh](../hack/ensure-python.sh)
-or the Node check in [verify-markdownlint.sh](../hack/verify-markdownlint.sh),
+When raising the Python minimum, update [ensure-python.sh](../hack/ensure-python.sh),
 the [dev prerequisites](csi-dev.md), and the validation versions below together.
 The [Linux workflow](../.github/workflows/linux.yaml) selects Python 3.12;
-ensure CI and its Node runtime meet the new minimum. CI and local minimum
-versions need not be identical.
+ensure CI meets the new minimum. CI and local minimum versions need not be identical.
 
 ## Validate an update
 
@@ -174,10 +220,13 @@ done
 ```
 
 Cross-downloading is not native ARM64 execution coverage. Run the affected
-verifiers on an ARM64 host before claiming that coverage. For Node/native-tool
-checks, use `node:20-bookworm-slim` with the same mounts and install `git`,
-`curl`, `xz-utils`, and `ca-certificates` inside it. Helm chart verification also
+verifiers on an ARM64 host before claiming that coverage. For Markdown checks,
+use `node:22.22.2-bookworm-slim`, `node:24.15.0-bookworm-slim` and
+`node:26.0.0-bookworm-slim` with the same mounts. Install `git` and
+`ca-certificates` and run `hack/verify-markdownlint.sh` twice, removing npm
+from `PATH` before the warm run. For native-tool checks also install `curl`
+and `xz-utils`. Helm chart verification also
 requires `make`; misspell and golangci-lint require a compatible Go compiler,
 which the Node image does not provide. Follow the
 [Go version guidance](csi-dev.md#clone-repo-and-build-locally). Run the corresponding
-verifiers twice, removing npm or disabling downloads before the warm run.
+native verifiers twice, disabling downloads before the warm run.

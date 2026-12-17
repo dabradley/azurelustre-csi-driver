@@ -57,7 +57,7 @@ FILES=()
 while IFS= read -r -d '' file; do
   case "${file}" in
     .git | .git/* | */.git | */.git/* | .jj | .jj/* | */.jj | */.jj/*) continue ;;
-    vendor/* | _output/* | *.jpg | *.png | *.sum | *.svg) continue ;;
+    vendor/* | _output/* | hack/tools/markdownlint/package-lock.json | *.jpg | *.png | *.sum | *.svg) continue ;;
     *) FILES+=("${file}") ;;
   esac
 done <"${temp_dir}/files"

@@ -22,37 +22,49 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "${ROOT}"
 
 if ! command -v node >/dev/null 2>&1; then
-  echo "Node.js 20 or later is required for Markdown verification. Install it and make node available on PATH, or activate a supported Node.js environment." >&2
-  exit 1
-fi
-if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 20 ? 1 : 0)'; then
-  echo "Node.js 20 or later is required for Markdown verification. Upgrade node on PATH, or activate a supported Node.js environment." >&2
+  echo "Node.js is required for Markdown verification. Activate a supported Node.js release on PATH (see docs/csi-dev.md)." >&2
   exit 1
 fi
 
-readonly MARKDOWNLINT_VERSION="0.48.0"
-readonly MARKDOWNLINT_DIR="${ROOT}/_output/tools/markdownlint/${MARKDOWNLINT_VERSION}"
+readonly MARKDOWNLINT_SOURCE="${ROOT}/hack/tools/markdownlint"
+MARKDOWNLINT_VERSION=$(node -p 'require(process.argv[1]).dependencies["markdownlint-cli"]' "${MARKDOWNLINT_SOURCE}/package.json")
+if [[ ! "${MARKDOWNLINT_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "Pin markdownlint-cli to an exact release in ${MARKDOWNLINT_SOURCE}/package.json." >&2
+  exit 1
+fi
+
+# npm checks engine requirements at install time, so reuse only on the same Node version.
+node_version=$(node --version)
+inputs_hash=$(cat "${MARKDOWNLINT_SOURCE}/package.json" "${MARKDOWNLINT_SOURCE}/package-lock.json" | sha256sum)
+readonly MARKDOWNLINT_DIR="${ROOT}/_output/tools/markdownlint/${MARKDOWNLINT_VERSION}/${inputs_hash%% *}/${node_version}"
 readonly MARKDOWNLINT_BIN="${MARKDOWNLINT_DIR}/node_modules/.bin/markdownlint"
 
-installed_version=""
-if [[ -x "${MARKDOWNLINT_BIN}" ]]; then
-  installed_version=$("${MARKDOWNLINT_BIN}" --version 2>&1) || installed_version=""
-fi
-if [[ "${installed_version}" != "${MARKDOWNLINT_VERSION}" ]]; then
+markdownlint_version_matches() {
+  local installed_version
+  [[ -x "${MARKDOWNLINT_BIN}" ]] &&
+    installed_version=$("${MARKDOWNLINT_BIN}" --version) &&
+    [[ "${installed_version}" == "${MARKDOWNLINT_VERSION}" ]]
+}
+
+if [[ ! -f "${MARKDOWNLINT_DIR}/.installed" ]] || ! markdownlint_version_matches; then
   if ! command -v npm >/dev/null 2>&1; then
-    echo "npm is required to install markdownlint. Install npm for Node.js 20 or later and make it available on PATH." >&2
+    echo "npm is required to install markdownlint. Install npm for your Node.js release and make it available on PATH." >&2
     exit 1
   fi
 
-  rm -rf "${MARKDOWNLINT_DIR}"
   mkdir -p "${MARKDOWNLINT_DIR}"
+  rm -f "${MARKDOWNLINT_DIR}/.installed"
+  cp "${MARKDOWNLINT_SOURCE}/package.json" "${MARKDOWNLINT_SOURCE}/package-lock.json" "${MARKDOWNLINT_DIR}/"
   echo "Installing markdownlint-cli ${MARKDOWNLINT_VERSION} ..."
-  npm install \
-    --prefix "${MARKDOWNLINT_DIR}" \
-    --ignore-scripts \
-    --no-audit \
-    --no-fund \
-    "markdownlint-cli@${MARKDOWNLINT_VERSION}"
+  (
+    cd "${MARKDOWNLINT_DIR}"
+    npm ci --engine-strict --ignore-scripts --no-audit --no-fund
+  )
+  if ! markdownlint_version_matches; then
+    echo "Expected markdownlint-cli ${MARKDOWNLINT_VERSION} after npm ci in ${MARKDOWNLINT_DIR}." >&2
+    exit 1
+  fi
+  touch "${MARKDOWNLINT_DIR}/.installed"
 fi
 
 echo "Verifying markdownlint ${MARKDOWNLINT_VERSION}"

@@ -63,3 +63,13 @@ updates:
           - "sigs.k8s.io/cloud-provider-azure/*"
         update-types:
           - "patch"
+
+  # Markdown verification follows the default branch.
+  - package-ecosystem: "npm"
+    directory: "/hack/tools/markdownlint"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    versioning-strategy: "increase"
+    labels:
+      - "dependencies"
