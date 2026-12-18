@@ -1182,8 +1182,8 @@ k8s.io/kubernetes/pkg/volume/util/types
 # k8s.io/mount-utils v0.36.3 => k8s.io/mount-utils v0.36.3
 ## explicit; go 1.26.0
 k8s.io/mount-utils
-# k8s.io/utils v0.0.0-20260707023825-cf1189d6abe3
-## explicit; go 1.25
+# k8s.io/utils v0.0.0-20261209134722-0fdc4ec4e9cd
+## explicit; go 1.26
 k8s.io/utils/buffer
 k8s.io/utils/clock
 k8s.io/utils/dump
