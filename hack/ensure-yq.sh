@@ -18,11 +18,11 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 # renovate: datasource=github-releases
-readonly YQ_VERSION="v4.53.3"
-# renovate: datasource=github-release-attachments digestVersion=v4.53.3
-readonly YQ_SHA256_AMD64="fa52a4e758c63d38299163fbdd1edfb4c4963247918bf9c1c5d31d84789eded4"
-# renovate: datasource=github-release-attachments digestVersion=v4.53.3
-readonly YQ_SHA256_ARM64="578648e463a11c1b6db6010cbf41eafed6bee79466fcffa1bb446672cf7945ea"
+readonly YQ_VERSION="v4.55.1"
+# renovate: datasource=github-release-attachments digestVersion=v4.55.1
+readonly YQ_SHA256_AMD64="6e92be74575f4a03255b0aff9f7fcba37071a26c955387d4f62ca21ed4e190e9"
+# renovate: datasource=github-release-attachments digestVersion=v4.55.1
+readonly YQ_SHA256_ARM64="69d0349df0e6b6bcedc7261d4672c09169505fbbbce277e4a20dcec8ee7580e9"
 readonly YQ_DIR="${ROOT}/_output/tools/yq/${YQ_VERSION}"
 readonly YQ_BIN="${YQ_DIR}/yq"
 
