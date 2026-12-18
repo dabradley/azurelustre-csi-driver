@@ -1,4 +1,4 @@
-Azure Lustre CSI Driver (latest) installed.
+Azure Lustre CSI Driver ({{ .Values.image.tag }}) installed.
 
 To verify:
   kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }} -o wide
@@ -12,7 +12,7 @@ Choose what data to retain BEFORE deleting claims. For dynamically provisioned
 volumes, reclaim policy "Delete" deletes the backing filesystem and its data;
 "Retain" preserves it. Save the filesystem mapping before removing its PV.
 Safe teardown and recovery:
-  https://github.com/kubernetes-sigs/azurelustre-csi-driver/blob/development/charts/README.md#uninstall
+  https://github.com/kubernetes-sigs/azurelustre-csi-driver/blob/main/charts/README.md#uninstall
 
 After completing that procedure, for a direct Helm installation:
   helm uninstall {{ .Release.Name }} -n {{ .Release.Namespace }} --wait --timeout {{ add .Values.preDeleteGuard.activeDeadlineSeconds 60 }}s

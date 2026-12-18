@@ -119,7 +119,7 @@ for deadline in 300 721; do
   for guard_enabled in true false; do
     for rbac_create in true false; do
       rendered=$(helm template docs-test "${NOTES_CHART}" --namespace docs-namespace \
-        -s templates/notes-probe.yaml --set-string csidriver.name=docs.csi.example.com \
+        -s templates/notes-probe.yaml --set-string csidriver.name=docs.csi.example.com,image.tag=v1.2.3 \
         --set "preDeleteGuard.enabled=${guard_enabled},rbac.create=${rbac_create},preDeleteGuard.ttlSecondsAfterFinished=61,preDeleteGuard.activeDeadlineSeconds=${deadline}")
       notes=$(yq eval '.data.notes' - <<<"${rendered}")
       guard_notes_valid=false
@@ -140,10 +140,11 @@ for deadline in 300 721; do
       [[ "${notes}" == *"WARNING: preDeleteGuard.enabled=false"* ]] && disabled_warning=true
       [[ "${notes}" == *"WARNING: preDeleteGuard.enabled=true but rbac.create=false"* ]] && rbac_warning=true
       [[ "${guard_enabled}" == true && "${rbac_create}" == false ]] && expected_rbac_warning=true
-      if [[ "${notes}" == *"Choose what data to retain BEFORE deleting claims"* && \
+      if [[ "${notes}" == "Azure Lustre CSI Driver (v1.2.3) installed."* && \
+        "${notes}" == *"Choose what data to retain BEFORE deleting claims"* && \
         "${notes}" == *'reclaim policy "Delete"'* && "${notes}" == *'"Retain" preserves it.'* && \
         "${notes}" == *"helm uninstall docs-test -n docs-namespace --wait --timeout $((deadline + 60))s"* && \
-        "${notes}" == *"https://github.com/kubernetes-sigs/azurelustre-csi-driver/blob/development/charts/README.md#uninstall"* && \
+        "${notes}" == *"https://github.com/kubernetes-sigs/azurelustre-csi-driver/blob/main/charts/README.md#uninstall"* && \
         "${guard_notes_valid}" == true && "${disabled_warning}" != "${guard_enabled}" && \
         "${rbac_warning}" == "${expected_rbac_warning}" ]]; then
         echo "PASS: uninstall notes (guard=${guard_enabled}, rbac=${rbac_create}, deadline=${deadline})"
@@ -220,15 +221,12 @@ run_uninstall_case "block: matching PVs" $'pv-a\npv-b\n' 0 0 1 0 "pv-a"
 run_uninstall_case "block: API failure" "" 1 0 1 0 "could not list PersistentVolumes"
 run_uninstall_case "allow: explicit force" "" 1 1 0 1 "--force skips the PersistentVolume safety check"
 
-# A 2 MiB YAML comment exceeds a pipe buffer, making an unread stdin fail
-# reliably without changing the production uninstall script or manifests.
+# The maintained uninstaller does not need adjacent deploy manifests.
 UNINSTALL_DIR="${WORK_DIR}/deploy"
 mkdir -p "${UNINSTALL_DIR}"
-cp "${UNINSTALL_SCRIPT}" "${PKG_ROOT}"/deploy/*.yaml "${UNINSTALL_DIR}/"
-printf '\n#%*s\n' "$((2 * 1024 * 1024))" '' \
-  >>"${UNINSTALL_DIR}/csi-azurelustre-controller.yaml"
+cp "${UNINSTALL_SCRIPT}" "${UNINSTALL_DIR}/"
 UNINSTALL_SCRIPT="${UNINSTALL_DIR}/uninstall-driver.sh"
-run_uninstall_case "allow: manifest larger than a pipe buffer" "" 0 0 0 1 "Uninstalled Azure Lustre CSI driver successfully."
+run_uninstall_case "allow: standalone uninstaller without manifests" "" 0 0 0 1 "Uninstalled Azure Lustre CSI driver successfully."
 
 echo
 if [[ "${FAILURES}" -ne 0 ]]; then

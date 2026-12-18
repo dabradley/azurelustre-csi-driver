@@ -7,7 +7,6 @@ updates:
     schedule:
       interval: "weekly"
       day: "monday"
-    target-branch: "development"
     labels:
       - "dependencies"
       - "github-actions"
@@ -23,7 +22,6 @@ updates:
     schedule:
       interval: "weekly"
       day: "monday"
-    target-branch: "development"
     labels:
       - "dependencies"
       - "go"
@@ -33,6 +31,11 @@ updates:
       # cloud provider. Use published module versions and verify compatibility;
       # staging-module replace directives are no longer needed.
       - dependency-name: "k8s.io/*"
+        # Coordinate routine version bumps without ignoring security fixes.
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
       # Provider/client minor upgrades can change the Azure SDK types they share.
       - dependency-name: "sigs.k8s.io/cloud-provider-azure"
         update-types:

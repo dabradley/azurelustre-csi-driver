@@ -20,9 +20,8 @@ The addition of native sidecar containers (init containers with `restartPolicy: 
 
 | Driver version | Image | Supported k8s version | Lustre client version |
 | -------------- | ----- | --------------------- | --------------------- |
-| main branch | mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:v0.7.0-jammy<br>mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:v0.7.0-noble<br>mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:v0.7.0-azurelinux3 | 1.29+ | 2.15.8 (jammy)<br>2.17.0 (noble)<br>2.17.0 (azurelinux3) |
-| development branch | mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:latest-jammy<br>mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:latest-noble<br>mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:latest-azurelinux3 | 1.29+ | 2.15.8 (jammy)<br>2.17.0 (noble)<br>2.17.0 (azurelinux3) |
-| v0.7.0 | mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:v0.7.0-jammy<br>mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:v0.7.0-noble<br>mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:v0.7.0-azurelinux3 | 1.29+ | 2.15.8 (jammy)<br>2.17.0 (noble)<br>2.17.0 (azurelinux3) |
+| main (development only) | mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:latest-jammy<br>mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:latest-noble<br>mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:latest-azurelinux3 | 1.29+ | 2.15.8 (jammy)<br>2.17.0 (noble)<br>2.17.0 (azurelinux3) |
+| v0.7.0 (default script install) | mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:v0.7.0-jammy<br>mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:v0.7.0-noble<br>mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:v0.7.0-azurelinux3 | 1.29+ | 2.15.8 (jammy)<br>2.17.0 (noble)<br>2.17.0 (azurelinux3) |
 | v0.6.0 | mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:v0.6.0-jammy<br>mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:v0.6.0-noble<br>mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:v0.6.0-azurelinux3 | 1.29+ | 2.15.8 (jammy)<br>2.17.0 (noble)<br>2.17.0 (azurelinux3) |
 | v0.4.0 | mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:v0.4.0-jammy<br>mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:v0.4.0-noble | 1.21+ | 2.15.7 (jammy)<br>2.16.1 (noble) |
 | v0.3.1 | mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:v0.3.1 | 1.21+ | 2.15.7 |
@@ -79,6 +78,10 @@ The uninstall guard blocks removal while driver-owned PersistentVolumes exist,
 but it cannot detect a `CreateVolume` operation that has not produced a PV. It
 also does not run on ordinary pod termination. A successful shutdown is not a
 substitute for these pre-uninstall checks.
+
+Starting with v1.0.0, moving from 0.x to 1.x requires a clean driver reinstall.
+Use the [migration procedure](docs/install-csi-driver.md#migrate-from-0x-to-1x)
+to preserve and reattach any Lustre filesystems you intend to keep.
 
 For startup failures, unexpected restarts, or cleanup timeouts, use the
 [driver lifecycle troubleshooting steps](docs/csi-debug.md#driver-startup-and-shutdown-failures).
